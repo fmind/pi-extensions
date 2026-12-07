@@ -157,11 +157,30 @@ export function htmlToReadableText(html: string): string {
 	let i = 0;
 	let skipTag: string | null = null;
 	while (i < html.length) {
+		if (skipTag) {
+			const closeRe = new RegExp(`</${skipTag}(?=[\\s>])`, "gi");
+			closeRe.lastIndex = i;
+			const match = closeRe.exec(html);
+			if (!match) break;
+			const closeGt = html.indexOf(">", match.index + match[0].length);
+			if (closeGt === -1) break;
+			skipTag = null;
+			out.push(" ");
+			i = closeGt + 1;
+			continue;
+		}
 		if (html[i] !== "<") {
 			const nextLt = html.indexOf("<", i);
 			const end = nextLt === -1 ? html.length : nextLt;
-			if (!skipTag) out.push(html.slice(i, end));
+			out.push(html.slice(i, end));
 			i = end;
+			continue;
+		}
+		if (html.startsWith("<!--", i)) {
+			const endComment = html.indexOf("-->", i + 4);
+			if (endComment === -1) break;
+			out.push(" ");
+			i = endComment + 3;
 			continue;
 		}
 		const closeGt = html.indexOf(">", i + 1);
@@ -171,12 +190,7 @@ export function htmlToReadableText(html: string): string {
 		const rawName = (isClose ? tagBody.slice(1) : tagBody).trimStart();
 		const nameEnd = rawName.search(/[\s/]/);
 		const tagName = (nameEnd === -1 ? rawName : rawName.slice(0, nameEnd)).toLowerCase();
-		if (skipTag) {
-			if (isClose && tagName === skipTag) {
-				skipTag = null;
-				out.push(" ");
-			}
-		} else if (!isClose && SKIP_HTML_TAGS.has(tagName)) {
+		if (!isClose && SKIP_HTML_TAGS.has(tagName)) {
 			skipTag = tagName;
 		} else if (tagName === "br" || (isClose && BLOCK_HTML_TAGS.has(tagName))) {
 			out.push("\n");
@@ -188,9 +202,9 @@ export function htmlToReadableText(html: string): string {
 	return out
 		.join("")
 		.replace(/&(?:nbsp|amp|lt|gt|quot|#39);/g, (entity) => HTML_ENTITIES[entity] ?? entity)
-		.replace(/[ \t]*\n[ \t]*/g, "\n")
+		.replace(/[ \t]+/g, " ")
+		.replace(/ ?\n ?/g, "\n")
 		.replace(/\n{3,}/g, "\n\n")
-		.replace(/[ \t]{2,}/g, " ")
 		.trim();
 }
 
@@ -199,10 +213,30 @@ export interface ValidatedTarget {
 	family: 4 | 6;
 }
 
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	if (signal.aborted) return Promise.reject(new Error("aborted"));
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(new Error("aborted"));
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(val) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(val);
+			},
+			(err) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(err);
+			},
+		);
+	});
+}
+
 export async function resolvePublicHttpsTarget(
 	url: URL,
 	lookupFn: typeof lookup = lookup,
-): Promise<{ target?: ValidatedTarget; error?: string }> {
+	signal?: AbortSignal,
+): Promise<{ targets?: ValidatedTarget[]; error?: string }> {
 	if (url.protocol !== "https:") return { error: "web_fetch only allows public https:// URLs." };
 	if (url.port && url.port !== "443") return { error: "web_fetch only allows HTTPS port 443." };
 	if (url.username || url.password) return { error: "web_fetch rejects URLs containing credentials." };
@@ -210,27 +244,34 @@ export async function resolvePublicHttpsTarget(
 	const host = url.hostname.replace(/^\[|\]$/g, "");
 	const directFamily = isIP(host);
 	if (directFamily === 4 || directFamily === 6) {
-		return { target: { address: host, family: directFamily } };
+		return { targets: [{ address: host, family: directFamily }] };
+	}
+	if (signal?.aborted) {
+		return { error: `web_fetch aborted while resolving host: ${host}` };
 	}
 	try {
-		const resolved = (await lookupFn(host, { all: true, verbatim: true })) as Array<{
+		const resolved = (await raceWithAbort(lookupFn(host, { all: true, verbatim: true }), signal)) as Array<{
 			address: string;
 			family: number;
 		}>;
 		if (resolved.length === 0) {
 			return { error: `web_fetch failed to resolve host: ${host}` };
 		}
+		const targets: ValidatedTarget[] = [];
 		for (const entry of resolved) {
 			const addrFamily = isIP(entry.address);
 			if (addrFamily === 0 || isPrivateHost(entry.address)) {
 				return { error: "web_fetch blocked host resolving to a private or reserved IP address." };
 			}
+			targets.push({ address: entry.address, family: addrFamily });
 		}
-		const first = resolved[0]!;
-		const family = first.family === 6 ? 6 : 4;
-		return { target: { address: first.address, family } };
+		return { targets };
 	} catch {
-		return { error: `web_fetch failed to resolve host: ${host}` };
+		return {
+			error: signal?.aborted
+				? `web_fetch aborted while resolving host: ${host}`
+				: `web_fetch failed to resolve host: ${host}`,
+		};
 	}
 }
 
@@ -239,15 +280,20 @@ export interface PinnedResponse {
 	location?: string;
 	contentType: string;
 	body: string;
+	truncated: boolean;
 }
 
 export function fetchPinnedHttps(
 	url: URL,
-	target: ValidatedTarget,
+	targets: readonly ValidatedTarget[],
 	signal: AbortSignal,
 	maxBytes: number,
 	requestFn: typeof https.request = https.request,
 ): Promise<PinnedResponse> {
+	if (targets.length === 0) {
+		return Promise.reject(new Error("web_fetch requires at least one validated target"));
+	}
+	const primary = targets[0]!;
 	return new Promise((resolve, reject) => {
 		const hostname = url.hostname.replace(/^\[|\]$/g, "");
 		let settled = false;
@@ -269,42 +315,48 @@ export function fetchPinnedHttps(
 					"User-Agent": "pi-web-fetch/1.0",
 				},
 				signal,
-				// Pin connection strictly to the pre-validated IP to prevent DNS rebinding TOCTOU.
+				// Pin connections strictly to pre-validated public IPs to prevent DNS rebinding TOCTOU.
 				lookup: (_host, opts, cb) => {
 					if (typeof opts === "object" && opts !== null && "all" in opts && opts.all) {
-						cb(null, [{ address: target.address, family: target.family }]);
+						cb(
+							null,
+							targets.map((t) => ({ address: t.address, family: t.family })),
+						);
 					} else {
-						cb(null, target.address, target.family);
+						cb(null, primary.address, primary.family);
 					}
 				},
 			},
 			(res) => {
+				res.on("error", fail);
 				const status = res.statusCode ?? 0;
 				const location = typeof res.headers.location === "string" ? res.headers.location : undefined;
 				const contentType = typeof res.headers["content-type"] === "string" ? res.headers["content-type"] : "";
 				if (status >= 300 && status < 400 && location) {
-					res.resume();
 					if (!settled) {
 						settled = true;
-						resolve({ status, location, contentType, body: "" });
+						resolve({ status, location, contentType, body: "", truncated: false });
 					}
+					res.destroy();
 					return;
 				}
 				const chunks: Buffer[] = [];
 				let total = 0;
+				let truncated = false;
 				const finish = () => {
 					if (settled) return;
 					settled = true;
-					resolve({ status, location, contentType, body: Buffer.concat(chunks, total).toString("utf-8") });
+					resolve({ status, location, contentType, body: Buffer.concat(chunks, total).toString("utf-8"), truncated });
 				};
 				res.on("data", (chunk: Buffer) => {
 					if (settled) return;
 					const remaining = maxBytes - total;
-					if (chunk.byteLength >= remaining) {
+					if (chunk.byteLength > remaining) {
 						if (remaining > 0) {
 							chunks.push(chunk.subarray(0, remaining));
 							total += remaining;
 						}
+						truncated = true;
 						finish();
 						res.destroy();
 						return;
@@ -321,7 +373,6 @@ export function fetchPinnedHttps(
 						fail(new Error("web_fetch connection closed before response completed"));
 					}
 				});
-				res.on("error", fail);
 			},
 		);
 		req.on("error", fail);

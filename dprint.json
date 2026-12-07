@@ -1,0 +1,18 @@
+{
+  "$schema": "https://dprint.dev/schemas/v0.json",
+  // Docs: https://dprint.dev/config/
+  "lineWidth": 120,
+  "excludes": [
+    "**/*-lock.json",
+    ".agents/**"
+  ],
+  "markdown": {
+    "textWrap": "never"
+  },
+  "plugins": [
+    "npm:dprint-plugin-yaml@0.6.0@aee3873f443c9f749521ea171cd38ed381491123aa4530684dd0d6e3deb6727b",
+    "npm:@dprint/json@0.28.2@7c9d82f80acbd92d5c493f1a897c7b40c8529e0a7d04a81b071d14898cef8acb",
+    "npm:@dprint/markdown@0.30.2@80fdd415f12b875056fa40a3fff0adf13a219df8c94df85d64911ee8541ac5d4",
+    "npm:@dprint/toml@0.11.2@87a6288cd22008eb75424ee544c9ee0f50f0528c4f4150bb3438d163ae6953d4"
+  ]
+}

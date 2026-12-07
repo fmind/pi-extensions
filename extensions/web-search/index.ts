@@ -19,6 +19,13 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_FETCH_BYTES = 512 * 1024;
 const MAX_FETCH_CHARS = 24_000;
 const MAX_REDIRECTS = 5;
+const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
+
+interface CachedValue<T> {
+	value: T;
+	expiresAtMono: number;
+	expiresAtWall: number;
+}
 
 interface GroundingChunk {
 	web?: { uri?: string; title?: string };
@@ -41,6 +48,33 @@ interface GenerateContentResponse {
 	error?: { message?: string };
 }
 
+function isCacheFresh<T>(entry: CachedValue<T> | undefined): entry is CachedValue<T> {
+	return Boolean(entry && performance.now() < entry.expiresAtMono && Date.now() < entry.expiresAtWall);
+}
+
+function makeCache<T>(value: T, ttlMs: number): CachedValue<T> {
+	return { value, expiresAtMono: performance.now() + ttlMs, expiresAtWall: Date.now() + ttlMs };
+}
+
+function sanitizeDomainFilter(raw: string | undefined): string | undefined {
+	if (!raw) return undefined;
+	const firstToken =
+		raw
+			.trim()
+			.replace(/^site:/i, "")
+			.split(/\s+/)[0] ?? "";
+	let candidate = firstToken;
+	if (candidate.includes("://")) {
+		try {
+			candidate = new URL(candidate).hostname;
+		} catch {
+			return undefined;
+		}
+	}
+	candidate = candidate.replace(/\.+$/, "");
+	return DOMAIN_RE.test(candidate) ? candidate.toLowerCase() : undefined;
+}
+
 export function readAdcQuotaProject(adcPath?: string): string | undefined {
 	const resolved =
 		adcPath ||
@@ -58,15 +92,8 @@ export function readAdcQuotaProject(adcPath?: string): string | undefined {
 }
 
 export default function (pi: ExtensionAPI) {
-	let cachedToken: { value: string; expiresAt: number } | undefined;
-	let cachedProject: { value: string | undefined; expiresAt: number } | undefined;
-
-	// Tool execute results cannot set runtime error state directly, so patch it through the result hook.
-	pi.on("tool_result", (event) => {
-		if (event.toolName !== "web_search" && event.toolName !== "web_fetch") return;
-		const details = event.details as { isError?: boolean } | undefined;
-		if (details?.isError) return { isError: true };
-	});
+	let cachedToken: CachedValue<string> | undefined;
+	let cachedProject: CachedValue<string> | undefined;
 
 	async function resolveAdcProject(signal?: AbortSignal): Promise<string | undefined> {
 		const envProject =
@@ -74,7 +101,7 @@ export default function (pi: ExtensionAPI) {
 		if (envProject?.trim()) return envProject.trim();
 		const adcProject = readAdcQuotaProject();
 		if (adcProject) return adcProject;
-		if (cachedProject && performance.now() < cachedProject.expiresAt) {
+		if (isCacheFresh(cachedProject)) {
 			return cachedProject.value;
 		}
 		try {
@@ -82,7 +109,7 @@ export default function (pi: ExtensionAPI) {
 			if (res.code !== 0) return undefined;
 			const val = res.stdout.trim();
 			const project = val && val !== "(unset)" ? val : undefined;
-			cachedProject = { value: project, expiresAt: performance.now() + TOKEN_TTL_MS };
+			if (project) cachedProject = makeCache(project, TOKEN_TTL_MS);
 			return project;
 		} catch {
 			return undefined;
@@ -90,7 +117,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function getAdcToken(signal?: AbortSignal): Promise<string> {
-		if (cachedToken && performance.now() < cachedToken.expiresAt) {
+		if (isCacheFresh(cachedToken)) {
 			return cachedToken.value;
 		}
 		const res = await pi.exec("gcloud", ["auth", "application-default", "print-access-token"], {
@@ -101,7 +128,7 @@ export default function (pi: ExtensionAPI) {
 		if (res.code !== 0 || !token) {
 			throw new Error(res.stderr.trim() || "Failed to obtain Google ADC token via gcloud");
 		}
-		cachedToken = { value: token, expiresAt: performance.now() + TOKEN_TTL_MS };
+		cachedToken = makeCache(token, TOKEN_TTL_MS);
 		return token;
 	}
 
@@ -124,54 +151,83 @@ export default function (pi: ExtensionAPI) {
 			domain: Type.Optional(Type.String({ description: "Optional domain to prioritize (e.g., docs.python.org)" })),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
-			const prompt = params.domain
-				? `Answer concisely with citations, prioritizing site:${params.domain}: ${params.query}`
+			const safeDomain = sanitizeDomainFilter(params.domain);
+			const prompt = safeDomain
+				? `Answer concisely with citations, prioritizing site:${safeDomain}: ${params.query}`
 				: `Answer concisely with citations: ${params.query}`;
 			const project = await resolveAdcProject(signal);
 			const location = process.env.GOOGLE_CLOUD_LOCATION || "global";
 			const model = process.env.PI_WEB_SEARCH_MODEL || DEFAULT_MODEL;
-			const apiKey = process.env.GEMINI_API_KEY;
+			const apiKey = process.env.GEMINI_API_KEY?.trim();
 
-			let url: string;
+			let url: string | undefined;
+			let usingVertex = false;
 			const headers: Record<string, string> = { "Content-Type": "application/json" };
 
 			if (project) {
-				const token = await getAdcToken(signal);
-				url = resolveVertexEndpoint(project, location, model);
-				headers.Authorization = `Bearer ${token}`;
-				const quotaProject = process.env.GOOGLE_CLOUD_QUOTA_PROJECT || readAdcQuotaProject();
-				if (quotaProject) {
-					headers["x-goog-user-project"] = quotaProject;
+				try {
+					const token = await getAdcToken(signal);
+					url = resolveVertexEndpoint(project, location, model);
+					headers.Authorization = `Bearer ${token}`;
+					const quotaProject = process.env.GOOGLE_CLOUD_QUOTA_PROJECT || readAdcQuotaProject();
+					if (quotaProject) {
+						headers["x-goog-user-project"] = quotaProject;
+					}
+					usingVertex = true;
+				} catch (error) {
+					if (!apiKey || signal?.aborted) {
+						const msg = error instanceof Error ? error.message : String(error);
+						return {
+							content: [{ type: "text", text: `web_search authentication failed: ${msg}` }],
+							details: { error: "auth_failed", isError: true },
+							isError: true,
+						};
+					}
 				}
-			} else if (apiKey) {
+			}
+
+			if (!url && apiKey) {
 				url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 				headers["x-goog-api-key"] = apiKey;
-			} else {
+			}
+
+			if (!url) {
 				return {
 					content: [
 						{
 							type: "text",
-							text: "web_search requires Google ADC with a configured GCP project (`gcloud auth application-default login` + `gcloud config set project` or `GOOGLE_CLOUD_PROJECT`).",
+							text: "web_search requires Google ADC with a configured GCP project (`gcloud auth application-default login` + `gcloud config set project` or `GOOGLE_CLOUD_PROJECT`) or `GEMINI_API_KEY`.",
 						},
 					],
 					details: { error: "missing_credentials", isError: true },
+					isError: true,
 				};
 			}
 
 			const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 			const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
-			const response = await fetch(url, {
-				method: "POST",
-				headers,
-				signal: combinedSignal,
-				body: JSON.stringify({
-					contents: [{ role: "user", parts: [{ text: prompt }] }],
-					tools: [{ googleSearch: {} }],
-				}),
-			});
-
-			const rawBody = await response.text();
+			let response: Response;
+			let rawBody: string;
+			try {
+				response = await fetch(url, {
+					method: "POST",
+					headers,
+					signal: combinedSignal,
+					body: JSON.stringify({
+						contents: [{ role: "user", parts: [{ text: prompt }] }],
+						tools: [{ googleSearch: {} }],
+					}),
+				});
+				rawBody = await response.text();
+			} catch (error) {
+				const msg = error instanceof Error ? error.message : String(error);
+				return {
+					content: [{ type: "text", text: `web_search request failed: ${msg}` }],
+					details: { error: "request_failed", isError: true },
+					isError: true,
+				};
+			}
 			let payload: GenerateContentResponse | undefined;
 			try {
 				payload = rawBody ? (JSON.parse(rawBody) as GenerateContentResponse) : undefined;
@@ -185,12 +241,14 @@ export default function (pi: ExtensionAPI) {
 				return {
 					content: [{ type: "text", text: `web_search failed (${response.status}): ${msg}` }],
 					details: { status: response.status, isError: true },
+					isError: true,
 				};
 			}
 			if (!payload) {
 				return {
 					content: [{ type: "text", text: `web_search failed: invalid JSON response (HTTP ${response.status})` }],
 					details: { status: response.status, isError: true },
+					isError: true,
 				};
 			}
 
@@ -229,7 +287,7 @@ export default function (pi: ExtensionAPI) {
 				if (totalTokens > 0) {
 					pi.appendUsage({
 						kind: "web_search",
-						provider: project ? "google-vertex" : "google",
+						provider: usingVertex ? "google-vertex" : "google",
 						model,
 						usage: {
 							input,
@@ -250,12 +308,14 @@ export default function (pi: ExtensionAPI) {
 					query: params.query,
 					queries,
 					sourceCount: sources.length,
-					backend: project ? `vertex:${location}/${model}` : `gemini:${model}`,
+					backend: usingVertex ? `vertex:${location}/${model}` : `gemini:${model}`,
 				},
 			};
 		},
 		renderCall(args, theme) {
-			const q = args.domain ? `${args.query} (site:${args.domain})` : args.query;
+			const safeArgs = args ?? {};
+			const query = safeArgs.query || "...";
+			const q = safeArgs.domain ? `${query} (site:${safeArgs.domain})` : query;
 			return new Text(theme.fg("toolTitle", theme.bold("web_search ")) + theme.fg("muted", q), 0, 0);
 		},
 		renderResult(result, { expanded }, theme) {
@@ -288,6 +348,7 @@ export default function (pi: ExtensionAPI) {
 				return {
 					content: [{ type: "text", text: `Invalid URL: ${params.url}` }],
 					details: { error: "invalid_url", isError: true },
+					isError: true,
 				};
 			}
 
@@ -295,20 +356,31 @@ export default function (pi: ExtensionAPI) {
 			const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 			let response: PinnedResponse | undefined;
 			for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-				const validated = await resolvePublicHttpsTarget(currentUrl);
-				if (validated.error || !validated.target) {
+				const validated = await resolvePublicHttpsTarget(currentUrl, undefined, combinedSignal);
+				if (validated.error || !validated.targets || validated.targets.length === 0) {
 					const reason = validated.error ?? "web_fetch only allows public https:// URLs.";
 					return {
 						content: [{ type: "text", text: hop > 0 ? `Blocked redirect: ${reason}` : reason }],
 						details: { error: hop > 0 ? "blocked_redirect" : "blocked_url", isError: true },
+						isError: true,
 					};
 				}
-				response = await fetchPinnedHttps(currentUrl, validated.target, combinedSignal, MAX_FETCH_BYTES);
+				try {
+					response = await fetchPinnedHttps(currentUrl, validated.targets, combinedSignal, MAX_FETCH_BYTES);
+				} catch (error) {
+					const msg = error instanceof Error ? error.message : String(error);
+					return {
+						content: [{ type: "text", text: `web_fetch failed: ${msg}` }],
+						details: { error: "fetch_failed", isError: true },
+						isError: true,
+					};
+				}
 				if (response.status >= 300 && response.status < 400 && response.location) {
 					if (hop === MAX_REDIRECTS) {
 						return {
 							content: [{ type: "text", text: `web_fetch exceeded ${MAX_REDIRECTS} redirects.` }],
 							details: { error: "too_many_redirects", isError: true },
+							isError: true,
 						};
 					}
 					try {
@@ -317,6 +389,7 @@ export default function (pi: ExtensionAPI) {
 						return {
 							content: [{ type: "text", text: "web_fetch received an invalid redirect URL." }],
 							details: { error: "blocked_redirect", isError: true },
+							isError: true,
 						};
 					}
 					continue;
@@ -327,6 +400,7 @@ export default function (pi: ExtensionAPI) {
 				return {
 					content: [{ type: "text", text: "web_fetch failed: no response received." }],
 					details: { error: "no_response", isError: true },
+					isError: true,
 				};
 			}
 			const finalUrl = currentUrl;
@@ -334,6 +408,7 @@ export default function (pi: ExtensionAPI) {
 				return {
 					content: [{ type: "text", text: `web_fetch failed: HTTP ${response.status} for ${finalUrl.toString()}` }],
 					details: { status: response.status, isError: true },
+					isError: true,
 				};
 			}
 
@@ -342,8 +417,14 @@ export default function (pi: ExtensionAPI) {
 			const cleaned = contentType.includes("html") ? htmlToReadableText(raw) : raw.trim();
 			const requestedMax = Number.isFinite(params.maxChars) ? (params.maxChars as number) : 16_000;
 			const cap = Math.max(1000, Math.min(MAX_FETCH_CHARS, Math.round(requestedMax)));
-			const truncated = cleaned.length > cap;
-			const body = truncated ? `${cleaned.slice(0, cap)}\n\n[truncated at ${cap} chars]` : cleaned;
+			const charTruncated = cleaned.length > cap;
+			const truncated = response.truncated || charTruncated;
+			let body = charTruncated ? cleaned.slice(0, cap) : cleaned;
+			if (charTruncated) {
+				body += `\n\n[truncated at ${cap} chars]`;
+			} else if (response.truncated) {
+				body += `\n\n[truncated at ${MAX_FETCH_BYTES} bytes]`;
+			}
 
 			return {
 				content: [{ type: "text", text: `URL: ${finalUrl.toString()}\n\n${body}` }],
@@ -351,7 +432,8 @@ export default function (pi: ExtensionAPI) {
 			};
 		},
 		renderCall(args, theme) {
-			return new Text(theme.fg("toolTitle", theme.bold("web_fetch ")) + theme.fg("muted", args.url), 0, 0);
+			const url = args?.url || "...";
+			return new Text(theme.fg("toolTitle", theme.bold("web_fetch ")) + theme.fg("muted", url), 0, 0);
 		},
 		renderResult(result, { expanded }, theme) {
 			const details = result.details as { chars?: number; truncated?: boolean } | undefined;

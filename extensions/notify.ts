@@ -1,8 +1,8 @@
 /**
  * Desktop notifications for Pi via native terminal escape sequences.
  *
- * Emits OSC 777 (Ghostty, iTerm2, WezTerm) or OSC 99 (Kitty) when running directly outside
- * Zellij (inside Zellij 0.46+, Pi's native OSC 7501 attention handles desktop alerts cleanly
+ * Emits OSC 777 (Ghostty, iTerm2, WezTerm) or OSC 99 (Kitty) in TUI mode outside Zellij
+ * (inside Zellij 0.46+, Pi's native OSC 7501 attention handles desktop alerts cleanly
  * without duplicate popups). Sanitizes text to block terminal escape injection.
  */
 
@@ -36,12 +36,13 @@ function sendNotification(title: string, body: string): void {
 }
 
 export default function (pi: ExtensionAPI) {
-	pi.on("agent_settled", async (event) => {
-		if (event.aborted) return;
+	pi.on("agent_settled", async (event, ctx) => {
+		if (event.aborted || ctx.mode !== "tui") return;
 		sendNotification("Pi", "Ready for input");
 	});
 
-	pi.on("ui_prompt_start", async (event) => {
+	pi.on("ui_prompt_start", async (event, ctx) => {
+		if (ctx.mode !== "tui") return;
 		const title = event.title ? `Input needed: ${event.title}` : "Input needed";
 		sendNotification("Pi", title);
 	});

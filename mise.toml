@@ -1,0 +1,114 @@
+# :schema https://mise.jdx.dev/schema/mise.json
+# Docs: https://mise.jdx.dev/configuration.html
+
+min_version = "2026.12.3"
+
+[settings]
+lockfile = true
+lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
+minimum_release_age = "2d"
+
+[tool_config]
+locked = true
+
+[settings.task]
+run_auto_install = false
+quiet = true
+
+[task_config]
+dir = "{{config_root}}"
+
+[tools]
+betterleaks = "1.10.1"
+biome = "2.6.10"
+dprint = "0.66.1"
+jactionlint = "2.7.0"
+lefthook = "2.3.1"
+node = "26.14.0"
+shellcheck = "0.12.0"
+
+[tools."github:microsoft/typescript-go"]
+bin_path = "package/lib"
+version = "typescript/v7.0.2"
+
+[tools."github:microsoft/typescript-go".platforms]
+linux-arm64 = { asset_pattern = "typescript-linux-arm64.tgz" }
+linux-x64 = { asset_pattern = "typescript-linux-x64.tgz" }
+macos-arm64 = { asset_pattern = "typescript-darwin-arm64.tgz" }
+
+[tasks.all]
+alias = "a"
+description = "Run all static checks and tests"
+depends = ["check", "test"]
+
+[tasks.check]
+alias = "c"
+description = "Run all static checks in parallel"
+depends = ["check:local"]
+
+[tasks."check:local"]
+description = "Run offline static checks in parallel"
+depends = ["check:actions", "check:format", "check:leaks", "check:tasks", "check:ts"]
+
+[tasks."check:actions"]
+alias = "ca"
+description = "Lint GitHub Actions workflows and Dependabot config offline (jactionlint + shellcheck)"
+run = "jactionlint --profile pedantic"
+
+[tasks."check:actions:online"]
+description = "Audit GitHub Actions workflows online (needs GH_TOKEN; weekly in security.yml)"
+run = "jactionlint --online=strict --strict-exit"
+
+[tasks."check:format"]
+description = "Check config and Markdown formatting (dprint)"
+run = "dprint check"
+
+[tasks."check:leaks"]
+alias = "cs"
+description = "Scan working-tree files, including untracked files, for leaked secrets"
+run = "betterleaks dir . --config .betterleaks.toml --redact=100 --verbose --no-banner"
+
+[tasks."check:leaks:staged"]
+description = "Scan staged Git changes for leaked secrets"
+run = "betterleaks git --staged --config .betterleaks.toml --redact=100 --verbose --no-banner"
+
+[tasks."check:leaks:full"]
+description = "Scan the complete Git history (weekly in security.yml; needs a full clone)"
+run = "betterleaks git --config .betterleaks.toml --redact=100 --verbose --no-banner"
+
+[tasks."check:tasks"]
+description = "Validate repository task, lockfile, and Git hook definitions"
+output = "summary"
+env = { MISE_LOCKED_SCOPES = "project" }
+run = ["mise tasks validate", "mise lock --check", "lefthook validate"]
+
+[tasks."check:ts"]
+description = "Lint, format-check, and type-check TypeScript extensions and tests (biome + tsc)"
+run = [
+  "biome check --error-on-warnings extensions tests",
+  "tsc --noEmit",
+]
+
+[tasks.format]
+alias = "f"
+description = "Format all sources and configs"
+depends = ["format:dprint", "format:ts"]
+
+[tasks."format:dprint"]
+description = "Format JSON, Markdown, TOML, and YAML (dprint)"
+run = "dprint fmt --allow-no-files"
+
+[tasks."format:ts"]
+description = "Format and apply safe lint fixes to TypeScript sources (biome)"
+run = "biome check --write extensions tests"
+
+[tasks.install]
+alias = "i"
+description = "Install repository Git hooks"
+run = "lefthook install"
+
+[tasks.test]
+alias = "t"
+description = "Run the native Node TypeScript test suite"
+wait_for = ["check:leaks"]
+run = "node --test --import ./tests/pi-mocks.ts tests/*.test.ts"

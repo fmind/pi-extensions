@@ -2,16 +2,23 @@
   "name": "pi-extensions",
   "version": "0.1.0",
   "description": "Personal Pi coding agent extensions (guard, notify, subagent, web-search)",
-  "type": "module",
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/fmind/pi-extensions.git"
-  },
   "keywords": [
     "pi-package",
     "pi-extension"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fmind/pi-extensions.git"
+  },
+  "license": "MIT",
+  "type": "module",
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
   "pi": {
     "extensions": [
       "./extensions/guard.ts",
@@ -19,12 +26,5 @@
       "./extensions/subagent/index.ts",
       "./extensions/web-search/index.ts"
     ]
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-agent-core": "*",
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
-    "typebox": "*"
   }
 }

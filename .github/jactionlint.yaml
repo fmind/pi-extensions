@@ -1,0 +1,8 @@
+# Docs: https://jactionlint.jdx.dev/config
+profile: pedantic
+rules:
+  # dependabot.yml uses open-pull-requests-limit: 0 for security-updates-only mode;
+  # planned bumps run via upgrade-tools.
+  dependabot-missing-actions-update: off
+  missing-version-comment: error
+  mutable-runner-label: error

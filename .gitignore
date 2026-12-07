@@ -1,4 +1,12 @@
+# Docs: https://git-scm.com/docs/gitignore
+
+# Local agent harness directories.
+.claude/
+.gemini/
+.pi/
+
+# Local secrets and Node packages (this repo ships zero npm dependencies).
+.env
+.env.*
+!.env.example
 node_modules/
-__pycache__/
-.pytest_cache/
-.ruff_cache/

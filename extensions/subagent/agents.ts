@@ -24,6 +24,10 @@ export interface AgentDiscoveryResult {
 	projectRoot: string | null;
 }
 
+const VALID_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const VALID_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
+const VALID_TOOL_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+
 /**
  * Raw agent frontmatter. Values are `unknown` because `parseFrontmatter` runs a
  * real YAML parser, so any scalar or collection can appear here.
@@ -40,31 +44,62 @@ type AgentFrontmatter = {
 };
 
 /**
- * Normalize a frontmatter `tools` value to a list of tool names.
+ * Normalize and validate a frontmatter `tools` allowlist.
  *
- * Both spellings are valid YAML and both are in use:
- *
- *     tools: read, bash        # string
- *     tools: [read, bash]      # array
- *
- * so accept either. Anything else (a number, a map, a nested list) yields no
- * tools rather than throwing: this runs inside agent discovery, where a single
- * bad file must not take down every other agent in the same directory.
+ * Accepts both YAML string (`read, bash`) and array (`[read, bash]`) forms while rejecting
+ * modifier prefixes (`+`, `-`) and wildcards (`*`) so an explicit `tools:` field never silently
+ * expands into Pi's default tools.
  */
-function parseToolList(value: unknown): string[] | undefined {
-	const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
-	const tools = raw
-		.filter((t): t is string => typeof t === "string")
-		.map((t) => t.trim())
-		.filter(Boolean);
-	return tools.length > 0 ? tools : undefined;
+function parseToolList(value: unknown): { tools?: string[]; invalid?: boolean } {
+	if (value === undefined) return {};
+	const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : null;
+	if (!raw) return { invalid: true };
+	const tools: string[] = [];
+	for (const entry of raw) {
+		if (typeof entry !== "string") return { invalid: true };
+		const trimmed = entry.trim();
+		if (!trimmed) continue;
+		if (!VALID_TOOL_RE.test(trimmed)) return { invalid: true };
+		tools.push(trimmed);
+	}
+	return tools.length > 0 ? { tools } : { invalid: true };
+}
+
+function parseModel(value: unknown): { model?: string; invalid?: boolean } {
+	if (value === undefined) return {};
+	if (typeof value !== "string") return { invalid: true };
+	const trimmed = value.trim();
+	if (!trimmed) return {};
+	return VALID_MODEL_RE.test(trimmed) ? { model: trimmed } : { invalid: true };
+}
+
+function isRealDirectory(p: string, allowSymlink: boolean): boolean {
+	try {
+		return (allowSymlink ? fs.statSync(p) : fs.lstatSync(p)).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+function isStrictlyInside(parentDir: string, candidate: string): boolean {
+	const rel = path.relative(parentDir, candidate);
+	return rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
 function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig[] {
 	const agents: AgentConfig[] = [];
 
-	if (!fs.existsSync(dir)) {
+	if (!isRealDirectory(dir, source === "user")) {
 		return agents;
+	}
+
+	let realDir: string | null = null;
+	if (source === "project") {
+		try {
+			realDir = fs.realpathSync(dir);
+		} catch {
+			return agents;
+		}
 	}
 
 	let entries: fs.Dirent[];
@@ -80,6 +115,15 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 		if (source === "project" ? !entry.isFile() : !entry.isFile() && !entry.isSymbolicLink()) continue;
 
 		const filePath = path.join(dir, entry.name);
+		if (source === "project") {
+			try {
+				if (!fs.lstatSync(filePath).isFile()) continue;
+				if (!realDir || !isStrictlyInside(realDir, fs.realpathSync(filePath))) continue;
+			} catch {
+				continue;
+			}
+		}
+
 		let content: string;
 		try {
 			content = fs.readFileSync(filePath, "utf-8");
@@ -87,17 +131,32 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 			continue;
 		}
 
-		const { frontmatter, body } = parseFrontmatter<AgentFrontmatter>(content);
+		let frontmatter: AgentFrontmatter;
+		let body: string;
+		try {
+			({ frontmatter, body } = parseFrontmatter<AgentFrontmatter>(content));
+		} catch {
+			continue;
+		}
 
-		if (typeof frontmatter.name !== "string" || typeof frontmatter.description !== "string") {
+		if (
+			typeof frontmatter.name !== "string" ||
+			!VALID_NAME_RE.test(frontmatter.name) ||
+			typeof frontmatter.description !== "string"
+		) {
+			continue;
+		}
+		const parsedTools = parseToolList(frontmatter.tools);
+		const parsedModel = parseModel(frontmatter.model);
+		if (parsedTools.invalid || parsedModel.invalid) {
 			continue;
 		}
 
 		agents.push({
 			name: frontmatter.name,
 			description: frontmatter.description,
-			tools: parseToolList(frontmatter.tools),
-			model: typeof frontmatter.model === "string" ? frontmatter.model : undefined,
+			tools: parsedTools.tools,
+			model: parsedModel.model,
 			systemPrompt: body,
 			source,
 			filePath,
@@ -105,14 +164,6 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 	}
 
 	return agents;
-}
-
-function isDirectory(p: string): boolean {
-	try {
-		return fs.statSync(p).isDirectory();
-	} catch {
-		return false;
-	}
 }
 
 function findGitRoot(cwd: string): string | null {
@@ -130,8 +181,11 @@ function findNearestProjectAgentsDir(cwd: string): { projectAgentsDir: string | 
 	const boundary = findGitRoot(resolvedCwd) ?? resolvedCwd;
 	let currentDir = resolvedCwd;
 	while (true) {
-		const candidate = path.join(currentDir, CONFIG_DIR_NAME, "agents");
-		if (isDirectory(candidate)) return { projectAgentsDir: candidate, projectRoot: boundary };
+		const configDir = path.join(currentDir, CONFIG_DIR_NAME);
+		const candidate = path.join(configDir, "agents");
+		if (isRealDirectory(configDir, false) && isRealDirectory(candidate, false)) {
+			return { projectAgentsDir: candidate, projectRoot: boundary };
+		}
 		if (currentDir === boundary) return { projectAgentsDir: null, projectRoot: boundary };
 		const parentDir = path.dirname(currentDir);
 		if (parentDir === currentDir) return { projectAgentsDir: null, projectRoot: boundary };
@@ -174,8 +228,13 @@ export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryRe
 	const userDir = path.join(getAgentDir(), "agents");
 	const { projectAgentsDir, projectRoot } = findNearestProjectAgentsDir(cwd);
 
+	if (scope !== "user" && scope !== "project" && scope !== "both") {
+		return { agents: [], projectAgentsDir, projectRoot };
+	}
+
 	const userAgents = scope === "project" ? [] : loadAgentsFromDir(userDir, "user");
-	const projectAgents = scope === "user" || !projectAgentsDir ? [] : loadAgentsFromDir(projectAgentsDir, "project");
+	const projectAgents =
+		(scope === "project" || scope === "both") && projectAgentsDir ? loadAgentsFromDir(projectAgentsDir, "project") : [];
 
 	const agentMap = new Map<string, AgentConfig>();
 
@@ -186,7 +245,7 @@ export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryRe
 	} else if (scope === "user") {
 		for (const agent of BUILTIN_USER_AGENTS) agentMap.set(agent.name, agent);
 		for (const agent of userAgents) agentMap.set(agent.name, agent);
-	} else {
+	} else if (scope === "project") {
 		for (const agent of projectAgents) agentMap.set(agent.name, agent);
 	}
 

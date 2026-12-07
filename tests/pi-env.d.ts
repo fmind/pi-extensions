@@ -1,14 +1,8 @@
-// Ambient type declarations for Pi extension hosts and Node built-ins checked via `tsc --noEmit`.
+// Ambient type declarations for Pi 1.8.0 extension hosts and Node built-ins checked via `tsc --noEmit`.
 
 declare namespace NodeJS {
 	type ProcessEnv = Record<string, string | undefined>;
 	type Signals = string;
-	interface ErrnoException extends Error {
-		code?: string;
-		errno?: number;
-		syscall?: string;
-		path?: string;
-	}
 	interface ReadableStream {
 		on(event: string, listener: (...args: any[]) => void): this;
 		once?(event: string, listener: (...args: any[]) => void): this;
@@ -20,7 +14,8 @@ declare namespace NodeJS {
 		readonly writable: boolean;
 		readonly isTTY?: boolean;
 		write(chunk: string | Uint8Array): boolean;
-		end(): void;
+		end(chunk?: string | Uint8Array): void;
+		on?(event: string, listener: (...args: any[]) => void): this;
 	}
 }
 
@@ -31,14 +26,12 @@ declare interface Buffer extends Uint8Array {
 }
 
 declare var Buffer: {
-	alloc(size: number): Buffer;
 	from(input: string | Uint8Array, encoding?: string): Buffer;
 	concat(list: readonly Uint8Array[], totalLength?: number): Buffer;
 	byteLength(str: string, encoding?: string): number;
 };
 
 declare var process: {
-	readonly pid: number;
 	readonly platform: string;
 	readonly argv: string[];
 	readonly execPath: string;
@@ -46,11 +39,29 @@ declare var process: {
 	readonly stdout: NodeJS.WritableStream;
 	readonly stderr: NodeJS.WritableStream;
 	cwd(): string;
-	getuid?(): number;
+	kill(pid: number, signal?: string | number): boolean;
 };
+
+declare module "node:assert/strict" {
+	const assert: {
+		equal<T>(actual: unknown, expected: T, message?: string): asserts actual is T;
+		notEqual(actual: unknown, expected: unknown, message?: string): void;
+		deepEqual(actual: unknown, expected: unknown, message?: string): void;
+		ok(value: unknown, message?: string): asserts value;
+		match(str: string, regexp: RegExp, message?: string): void;
+		doesNotMatch(str: string, regexp: RegExp, message?: string): void;
+		rejects(
+			block: Promise<unknown> | (() => Promise<unknown>),
+			error?: RegExp | Error,
+			message?: string,
+		): Promise<void>;
+	};
+	export default assert;
+}
 
 declare module "node:child_process" {
 	export interface ChildProcessWithoutNullStreams {
+		readonly pid?: number;
 		readonly stdin: NodeJS.WritableStream;
 		readonly stdout: NodeJS.ReadableStream;
 		readonly stderr: NodeJS.ReadableStream;
@@ -66,11 +77,14 @@ declare module "node:child_process" {
 		args?: readonly string[],
 		options?: Record<string, unknown>,
 	): ChildProcessWithoutNullStreams;
-	export function spawnSync(
-		command: string,
-		args?: readonly string[],
-		options?: Record<string, unknown>,
-	): { status: number | null; stdout: string; stderr: string; error?: Error };
+}
+
+declare module "node:crypto" {
+	export interface Hash {
+		update(data: string | Uint8Array): this;
+		digest(encoding: "hex"): string;
+	}
+	export function createHash(algorithm: string): Hash;
 }
 
 declare module "node:dns/promises" {
@@ -78,6 +92,15 @@ declare module "node:dns/promises" {
 		hostname: string,
 		options: { all: true; verbatim?: boolean },
 	): Promise<Array<{ address: string; family: number }>>;
+}
+
+declare module "node:events" {
+	export class EventEmitter {
+		on(event: string, listener: (...args: any[]) => void): this;
+		once(event: string, listener: (...args: any[]) => void): this;
+		emit(event: string, ...args: any[]): boolean;
+		listenerCount(event: string): number;
+	}
 }
 
 declare module "node:fs" {
@@ -88,34 +111,25 @@ declare module "node:fs" {
 		isSymbolicLink(): boolean;
 	}
 	export interface Stats {
-		readonly mode?: number;
-		readonly uid?: number;
-		readonly size?: number;
 		isFile(): boolean;
 		isDirectory(): boolean;
 		isSymbolicLink(): boolean;
 	}
-	export const constants: {
-		readonly O_RDONLY: number;
-		readonly O_NOFOLLOW?: number;
-		readonly O_DIRECTORY?: number;
-	};
 	export const promises: {
 		mkdtemp(prefix: string): Promise<string>;
 		writeFile(p: string, data: string | Uint8Array, options?: Record<string, unknown> | string): Promise<void>;
 	};
-	export function closeSync(fd: number): void;
 	export function existsSync(p: string): boolean;
-	export function fstatSync(fd: number): Stats;
 	export function lstatSync(p: string): Stats;
-	export function openSync(p: string, flags: number): number;
+	export function mkdirSync(p: string, options?: { recursive?: boolean }): string | undefined;
+	export function mkdtempSync(prefix: string): string;
 	export function readdirSync(p: string, options: { withFileTypes: true }): Dirent[];
 	export function readFileSync(p: string, encoding: "utf8" | "utf-8"): string;
-	export function readlinkSync(p: string): string;
-	export function readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number | null): number;
 	export function realpathSync(p: string): string;
 	export function rmSync(p: string, options?: { recursive?: boolean; force?: boolean }): void;
 	export function statSync(p: string): Stats;
+	export function symlinkSync(target: string, p: string): void;
+	export function writeFileSync(p: string, data: string | Uint8Array, options?: Record<string, unknown> | string): void;
 }
 
 declare module "node:https" {
@@ -149,6 +163,21 @@ declare module "node:https" {
 	export function request(options: RequestOptions, callback?: (res: IncomingMessage) => void): ClientRequest;
 }
 
+declare module "node:module" {
+	export function registerHooks(hooks: {
+		resolve?: (
+			specifier: string,
+			context: Record<string, unknown>,
+			nextResolve: (specifier: string, context?: Record<string, unknown>) => any,
+		) => any;
+		load?: (
+			url: string,
+			context: Record<string, unknown>,
+			nextLoad: (url: string, context?: Record<string, unknown>) => any,
+		) => any;
+	}): void;
+}
+
 declare module "node:net" {
 	export function isIP(input: string): 0 | 4 | 6;
 }
@@ -156,20 +185,26 @@ declare module "node:net" {
 declare module "node:os" {
 	export function homedir(): string;
 	export function tmpdir(): string;
-	export function userInfo(): { username: string };
 }
 
 declare module "node:path" {
 	export const sep: string;
 	export function basename(p: string, suffix?: string): string;
 	export function dirname(p: string): string;
-	export function extname(p: string): string;
 	export function isAbsolute(p: string): boolean;
 	export function join(...paths: string[]): string;
-	export function normalize(p: string): string;
-	export function parse(p: string): { root: string; dir: string; base: string; ext: string; name: string };
 	export function relative(from: string, to: string): string;
 	export function resolve(...paths: string[]): string;
+}
+
+declare module "node:test" {
+	export function describe(name: string, fn: () => void | Promise<void>): void;
+	export function it(name: string, fn: () => void | Promise<void>): void;
+	export function test(name: string, fn: () => void | Promise<void>): void;
+}
+
+declare module "node:url" {
+	export function pathToFileURL(p: string): URL;
 }
 
 declare module "typebox" {
@@ -187,6 +222,7 @@ declare module "@earendil-works/pi-agent-core" {
 	export interface AgentToolResult<T = any> {
 		content: Array<{ type: string; text?: string; [key: string]: any }>;
 		details?: T;
+		isError?: boolean;
 	}
 }
 
@@ -240,15 +276,19 @@ declare module "@earendil-works/pi-ai" {
 
 declare module "@earendil-works/pi-tui" {
 	export class Text {
+		readonly text: string;
 		constructor(text: string, paddingX?: number, paddingY?: number);
 	}
 	export class Container {
+		readonly children: any[];
 		addChild(child: any): void;
 	}
 	export class Markdown {
+		readonly text: string;
 		constructor(text: string, paddingX?: number, paddingY?: number, theme?: any);
 	}
 	export class Spacer {
+		readonly lines: number;
 		constructor(lines?: number);
 	}
 }
@@ -266,23 +306,31 @@ declare module "@earendil-works/pi-coding-agent" {
 	export function getMarkdownTheme(): any;
 	export function truncateHead(
 		text: string,
-		opts?: Record<string, any>,
+		opts?: { maxLines?: number; maxBytes?: number },
 	): { content: string; truncated: boolean; totalBytes: number; outputBytes: number };
-	export function withFileMutationQueue<T>(filePath: string, fn: () => Promise<T>): Promise<T>;
 	export interface ExtensionTheme {
 		fg(color: string, text: string): string;
 		bg(color: string, text: string): string;
 		bold(text: string): string;
 		italic(text: string): string;
 	}
+	export interface ToolRenderContext {
+		keyHint(keybinding: string, description: string): string;
+		keyText?(keybinding: string): string;
+		expanded?: boolean;
+		isError?: boolean;
+		argsComplete?: boolean;
+	}
 	export interface ExtensionContext {
 		readonly cwd: string;
+		readonly mode: "tui" | "rpc" | "json" | "print";
 		readonly hasUI: boolean;
+		readonly signal?: AbortSignal;
 		readonly model?: Model<any>;
 		readonly thinkingLevel?: ThinkingLevel;
 		isProjectTrusted(): boolean;
 		ui: {
-			confirm(title: string, message: string): Promise<boolean>;
+			confirm(title: string, message: string, options?: { signal?: AbortSignal; timeout?: number }): Promise<boolean>;
 			notify(message: string, level?: "info" | "warning" | "error"): void;
 			theme: ExtensionTheme;
 		};
@@ -300,8 +348,13 @@ declare module "@earendil-works/pi-coding-agent" {
 			onUpdate: ((partial: AgentToolResult<any>) => void) | undefined,
 			ctx: ExtensionContext,
 		): Promise<AgentToolResult<any>>;
-		renderCall?(args: any, theme: ExtensionTheme, context?: any): any;
-		renderResult?(result: AgentToolResult<any>, options: { expanded: boolean }, theme: ExtensionTheme, context?: any): any;
+		renderCall?(args: any, theme: ExtensionTheme, context?: ToolRenderContext): any;
+		renderResult?(
+			result: AgentToolResult<any>,
+			options: { expanded: boolean },
+			theme: ExtensionTheme,
+			context?: ToolRenderContext,
+		): any;
 	}
 	export interface ExtensionAPI {
 		on(event: string, handler: (event: any, ctx: ExtensionContext) => any): void;

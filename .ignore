@@ -1,0 +1,3 @@
+# Docs: https://github.com/BurntSushi/ripgrep/blob/master/GUIDE.md#automatic-filtering
+# Search-only exclusions for ripgrep/fd; Git tracking is unaffected.
+mise.lock

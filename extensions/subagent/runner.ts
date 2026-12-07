@@ -14,18 +14,26 @@ import {
 	type ExtensionAPI,
 	type JsonAgentSessionEvent,
 	truncateHead,
-	withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
 import { type ChildStatus, getFinalOutput, type SingleResult, type SubagentDetails } from "./render.ts";
+import { MAX_STDERR_BYTES, resolveSubagentTimeoutMs, truncateUtf8Bytes } from "./utils.ts";
 
 const TRUNCATION_NOTICE_RESERVE = 256;
+const POST_EXIT_CLOSE_GRACE_MS = 250;
+const STDERR_TRUNCATED_SUFFIX = "\n[stderr truncated]";
 
 export type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
 
 export interface DispatchDefaults {
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
+}
+
+export interface RunAgentOptions {
+	timeoutMs?: number;
+	postExitGraceMs?: number;
+	invocation?: (args: string[]) => { command: string; args: string[] };
 }
 
 interface ProcessOutcome {
@@ -38,6 +46,16 @@ export interface ResolvedAgent {
 	agent?: AgentConfig;
 	available: AgentConfig[];
 	cwd: string;
+	cwdError?: string;
+}
+
+function unrefTimer(timer: unknown): void {
+	(timer as { unref?: () => void } | undefined)?.unref?.();
+}
+
+function isInsideOrEqual(parentDir: string, candidate: string): boolean {
+	const rel = path.relative(parentDir, candidate);
+	return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
 export function truncateModelOutput(output: string): string {
@@ -55,9 +73,7 @@ async function writePromptToTempFile(agentName: string, prompt: string): Promise
 	const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
 	const safeName = agentName.replace(/[^\w.-]+/g, "_");
 	const filePath = path.join(tmpDir, `prompt-${safeName}.md`);
-	await withFileMutationQueue(filePath, async () => {
-		await fs.promises.writeFile(filePath, prompt, { encoding: "utf-8", mode: 0o600 });
-	});
+	await fs.promises.writeFile(filePath, prompt, { encoding: "utf-8", mode: 0o600 });
 	return { dir: tmpDir, filePath };
 }
 
@@ -76,12 +92,37 @@ export function getPiInvocation(args: string[]): { command: string; args: string
 }
 
 export function resolveAgent(defaultCwd: string, scope: AgentScope, name: string, cwd?: string): ResolvedAgent {
-	const effectiveCwd = path.resolve(defaultCwd, cwd ?? ".");
-	const discovery = discoverAgents(effectiveCwd, scope);
+	let realBase: string;
+	try {
+		realBase = fs.realpathSync(defaultCwd);
+	} catch {
+		return { available: [], cwd: path.resolve(defaultCwd), cwdError: `Invalid workspace directory: ${defaultCwd}` };
+	}
+
+	const candidate = path.resolve(realBase, cwd ?? ".");
+	let realTarget: string;
+	try {
+		if (!fs.statSync(candidate).isDirectory()) {
+			return { available: [], cwd: realBase, cwdError: `Subagent cwd is not a directory: ${cwd}` };
+		}
+		realTarget = fs.realpathSync(candidate);
+	} catch {
+		return { available: [], cwd: realBase, cwdError: `Subagent cwd does not exist: ${cwd ?? defaultCwd}` };
+	}
+
+	if (!isInsideOrEqual(realBase, realTarget)) {
+		return {
+			available: [],
+			cwd: realBase,
+			cwdError: `Subagent cwd must stay inside the current workspace (${realBase}): ${cwd}`,
+		};
+	}
+
+	const discovery = discoverAgents(realTarget, scope);
 	return {
-		agent: discovery.agents.find((candidate) => candidate.name === name),
+		agent: discovery.agents.find((c) => c.name === name),
 		available: discovery.agents,
-		cwd: effectiveCwd,
+		cwd: realTarget,
 	};
 }
 
@@ -128,7 +169,11 @@ export function applyJsonSessionLine(
 	) {
 		return false;
 	}
-	const message = eventMessage as Message;
+	const message = (
+		eventMessage.role === "assistant" && !Array.isArray(eventMessage.content)
+			? { ...eventMessage, content: [] }
+			: eventMessage
+	) as Message;
 	currentResult.messages.push(message);
 	if (message.role === "assistant") {
 		currentResult.usage.turns++;
@@ -166,9 +211,13 @@ export async function runSingleAgent(
 	signal: AbortSignal | undefined,
 	onUpdate: OnUpdateCallback | undefined,
 	makeDetails: (results: SingleResult[]) => SubagentDetails,
+	options: RunAgentOptions = {},
 ): Promise<SingleResult> {
 	if (signal?.aborted) {
 		return createResult(agentName, task, "aborted", { step, errorMessage: "Subagent was aborted before starting" });
+	}
+	if (resolvedAgent.cwdError) {
+		return createResult(agentName, task, "failed", { step, errorMessage: resolvedAgent.cwdError });
 	}
 	const agent = resolvedAgent.agent;
 	if (!agent) {
@@ -179,7 +228,8 @@ export async function runSingleAgent(
 		});
 	}
 
-	const args: string[] = ["--mode", "json", "-p", "--no-session", "--exclude-tools", "subagent"];
+	// Pass --no-approve unconditionally so isolated workers never silently load project extensions/MCP/settings.
+	const args: string[] = ["--mode", "json", "-p", "--no-session", "--no-approve", "--exclude-tools", "subagent"];
 	const model = agent.model ?? dispatchDefaults.model;
 	if (model) args.push("--model", model);
 	if (!agent.model && dispatchDefaults.thinkingLevel) args.push("--thinking", dispatchDefaults.thinkingLevel);
@@ -197,6 +247,9 @@ export async function runSingleAgent(
 		});
 	};
 
+	const timeoutMs = options.timeoutMs ?? resolveSubagentTimeoutMs();
+	const postExitGraceMs = options.postExitGraceMs ?? POST_EXIT_CLOSE_GRACE_MS;
+
 	try {
 		if (agent.systemPrompt.trim()) {
 			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
@@ -209,38 +262,66 @@ export async function runSingleAgent(
 			return currentResult;
 		}
 
-		args.push(`Task: ${task}`);
+		args.push("--", `Task: ${task}`);
 		emitUpdate();
 		let wasAborted = false;
+		let wasTimedOut = false;
+		let stderrBytes = 0;
+		let stderrTruncated = false;
+
 		const outcome = await new Promise<ProcessOutcome>((resolve) => {
-			const invocation = getPiInvocation(args);
+			const invocation = (options.invocation ?? getPiInvocation)(args);
+			const useProcessGroup = process.platform !== "win32";
 			let settled = false;
 			let exited = false;
 			let closed = false;
 			let killTimer: ReturnType<typeof setTimeout> | undefined;
+			let postExitTimer: ReturnType<typeof setTimeout> | undefined;
 			let buffer = "";
 			let proc: ReturnType<typeof spawn>;
+
+			const killTree = (sig: NodeJS.Signals): boolean => {
+				if (useProcessGroup && typeof proc.pid === "number" && proc.pid > 0) {
+					try {
+						process.kill(-proc.pid, sig);
+						return true;
+					} catch {
+						/* fall back to direct child kill */
+					}
+				}
+				return proc.kill(sig);
+			};
 
 			const finish = (result: ProcessOutcome) => {
 				if (settled) return;
 				settled = true;
 				closed = true;
+				clearTimeout(timeoutTimer);
 				if (killTimer) clearTimeout(killTimer);
+				if (postExitTimer) clearTimeout(postExitTimer);
 				if (signal) signal.removeEventListener("abort", abortProcess);
 				resolve(result);
 			};
-			const abortProcess = () => {
+
+			const terminateProcess = (reason: "abort" | "timeout") => {
 				if (closed || exited || proc.exitCode !== null || proc.signalCode !== null) return;
-				if (!proc.kill("SIGTERM")) return;
-				wasAborted = true;
+				if (!killTree("SIGTERM")) return;
+				if (reason === "abort") wasAborted = true;
+				else wasTimedOut = true;
 				killTimer = setTimeout(() => {
-					if (!closed && !exited) proc.kill("SIGKILL");
-				}, 5000);
+					if (!closed && !exited) killTree("SIGKILL");
+				}, 5_000);
+				unrefTimer(killTimer);
 			};
+
+			const abortProcess = () => terminateProcess("abort");
+			const timeoutTimer = setTimeout(() => terminateProcess("timeout"), timeoutMs);
+			unrefTimer(timeoutTimer);
 
 			try {
 				proc = spawn(invocation.command, invocation.args, {
 					cwd: resolvedAgent.cwd,
+					detached: useProcessGroup,
 					shell: false,
 					stdio: ["ignore", "pipe", "pipe"],
 				});
@@ -249,9 +330,17 @@ export async function runSingleAgent(
 				return;
 			}
 
+			const flushBuffer = () => {
+				if (!buffer) return;
+				const remaining = buffer;
+				buffer = "";
+				if (applyJsonSessionLine(remaining, currentResult, pi, agentName)) emitUpdate();
+			};
+
 			proc.stdout?.setEncoding("utf8");
 			proc.stderr?.setEncoding("utf8");
 			proc.stdout?.on("data", (data: string) => {
+				if (settled) return;
 				const lines = data.split("\n");
 				lines[0] = buffer + lines[0];
 				buffer = lines.pop() || "";
@@ -260,16 +349,47 @@ export async function runSingleAgent(
 				}
 			});
 			proc.stderr?.on("data", (data: string) => {
+				if (settled || stderrTruncated) return;
+				const remaining = MAX_STDERR_BYTES - stderrBytes;
+				const chunkBytes = Buffer.byteLength(data, "utf8");
+				if (chunkBytes > remaining) {
+					if (remaining > 0) {
+						const { text } = truncateUtf8Bytes(data, remaining);
+						currentResult.stderr += text;
+						stderrBytes += Buffer.byteLength(text, "utf8");
+					}
+					currentResult.stderr += STDERR_TRUNCATED_SUFFIX;
+					stderrTruncated = true;
+					return;
+				}
 				currentResult.stderr += data;
+				stderrBytes += chunkBytes;
 			});
-			proc.on("exit", () => {
+			proc.on("exit", (code: number | null, terminationSignal: NodeJS.Signals | null) => {
 				exited = true;
+				// If a grandchild inherited stdio pipes, settle promptly after child exit instead of hanging forever.
+				postExitTimer = setTimeout(() => {
+					if (settled) return;
+					flushBuffer();
+					finish({ code, signal: terminationSignal });
+					proc.stdout?.destroy?.();
+					proc.stderr?.destroy?.();
+					if ((wasAborted || wasTimedOut) && useProcessGroup && typeof proc.pid === "number" && proc.pid > 0) {
+						try {
+							process.kill(-proc.pid, "SIGKILL");
+						} catch {
+							/* process group already gone */
+						}
+					}
+				}, postExitGraceMs);
+				unrefTimer(postExitTimer);
 			});
-			proc.on("close", (code, terminationSignal) => {
-				if (applyJsonSessionLine(buffer, currentResult, pi, agentName)) emitUpdate();
+			proc.on("close", (code: number | null, terminationSignal: NodeJS.Signals | null) => {
+				if (settled) return;
+				flushBuffer();
 				finish({ code, signal: terminationSignal });
 			});
-			proc.on("error", (error) => {
+			proc.on("error", (error: Error) => {
 				finish({ code: null, signal: null, spawnError: error });
 			});
 
@@ -284,6 +404,9 @@ export async function runSingleAgent(
 		if (wasAborted) {
 			currentResult.status = "aborted";
 			currentResult.errorMessage ||= "Subagent was aborted";
+		} else if (wasTimedOut) {
+			currentResult.status = "failed";
+			currentResult.errorMessage ||= `Subagent timed out after ${timeoutMs}ms`;
 		} else if (outcome.spawnError) {
 			currentResult.status = "failed";
 			currentResult.errorMessage = `Failed to spawn subagent: ${outcome.spawnError.message}`;

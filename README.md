@@ -1,13 +1,13 @@
 # pi-extensions
 
-Personal TypeScript extensions for the [Pi coding agent](https://github.com/earendil-works/pi).
+Personal, zero-dependency TypeScript extensions for the [Pi coding agent](https://github.com/earendil-works/pi).
 
 ## Included Extensions
 
 - **`extensions/guard.ts`**: Fail-closed Pi tool-call guard delegating to `~/.gemini/antigravity-cli/guard.py` (overridable via `FMIND_GUARD_PY`).
-- **`extensions/notify.ts`**: Emits OSC 777/99 terminal alerts on turn end outside Zellij.
-- **`extensions/subagent/`**: Spawns isolated `pi --mode json -p --no-session --exclude-tools subagent` workers.
-- **`extensions/web-search/`**: Vertex AI ADC `web_search` and SSRF-pinned `web_fetch`.
+- **`extensions/notify.ts`**: Emits sanitized OSC 777/99 terminal alerts in TUI mode outside Zellij.
+- **`extensions/subagent/`**: Spawns isolated `pi --mode json -p --no-session --no-approve --exclude-tools subagent` workers confined to the current workspace.
+- **`extensions/web-search/`**: Vertex AI ADC (or Gemini API) `web_search` and SSRF-pinned `web_fetch`.
 
 ## Install
 
@@ -21,10 +21,18 @@ Pin a full commit SHA in `~/.pi/agent/settings.json`:
 }
 ```
 
-## Verify
+## Development
+
+Install pinned tools and Git hooks, then run the full local gate (lint, type-check, formatting, workflow audit, leak scan, and native Node tests):
 
 ```bash
-biome check --config-path tests/ts extensions
-tsc -p tests/ts/tsconfig.json
-pytest -q tests/test_extensions.py
+mise install
+mise run install
+mise run all
 ```
+
+Run formatting or tests individually with `mise run format` and `mise run test`.
+
+## License
+
+[MIT](LICENSE)
