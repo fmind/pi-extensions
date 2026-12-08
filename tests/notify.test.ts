@@ -59,8 +59,8 @@ function makeCtx(mode: ExtensionContext["mode"]): ExtensionContext {
 }
 
 describe("notify extension", () => {
-	it("sanitizes OSC, CSI, control characters, and delimiter punctuation", () => {
-		const injected = "Repo\x1b]52;c;ZGF0YQ==\x07; title:\n\x1b[31mred\x1b[0m\x07end";
+	it("sanitizes OSC, CSI, control characters, Bidi overrides, and delimiter punctuation", () => {
+		const injected = "Repo\x1b]52;c;ZGF0YQ==\x07; title:\n\x1b[31mred\x1b[0m\u202e\u2066\u200f\x07end";
 		assert.equal(sanitizeNotifyText(injected), "Repo title red end");
 	});
 

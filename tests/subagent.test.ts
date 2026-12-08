@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { discoverAgents } from "../extensions/subagent/agents.ts";
+import { BUILTIN_USER_AGENTS, discoverAgents } from "../extensions/subagent/agents.ts";
 import subagentExtension from "../extensions/subagent/index.ts";
 import {
 	formatToolCall,
@@ -88,7 +88,17 @@ describe("subagent discovery and validation", () => {
 				linked.agents.map((a) => a.name),
 				["legit"],
 			);
+			assert.ok(linked.agents[0]?.contentSha256 && linked.agents[0]?.realPath);
 			assert.deepEqual(discoverAgents(repoLink, "invalid" as any).agents, []);
+
+			// Built-in research agent stays strictly air-gapped (no web_fetch)
+			const builtinResearch = BUILTIN_USER_AGENTS.find((a) => a.name === "research");
+			assert.deepEqual(builtinResearch?.tools, ["read", "grep", "find", "ls"]);
+
+			// Project-local agent omitting tools: defaults to read-only tools instead of inheriting bash/write
+			fs.writeFileSync(path.join(linkDir, "no-tools.md"), "---\nname: no-tools\ndescription: ok\n---\nbody\n");
+			const withDefaultTools = discoverAgents(repoLink, "project").agents.find((a) => a.name === "no-tools");
+			assert.deepEqual(withDefaultTools?.tools, ["read", "grep", "find", "ls"]);
 
 			// Symlinked .pi/agents directory itself must be rejected
 			const dirLinkRepo = path.join(tmp, "repo-dir-link");
@@ -147,6 +157,26 @@ describe("subagent runner, utils, and rendering", () => {
 			applyJsonSessionLine("{}", current, { appendUsage() {} } as unknown as ExtensionAPI, "reviewer"),
 			false,
 		);
+		// Non-assistant messages (user / toolResult) must not bloat persisted messages or emit updates
+		assert.equal(
+			applyJsonSessionLine(
+				JSON.stringify({ type: "message_end", message: { role: "toolResult", toolName: "read", content: "big" } }),
+				current,
+				{ appendUsage() {} } as unknown as ExtensionAPI,
+				"reviewer",
+			),
+			false,
+		);
+		assert.equal(
+			applyJsonSessionLine(
+				JSON.stringify({ type: "message_end", message: { role: "user", content: "prompt" } }),
+				current,
+				{ appendUsage() {} } as unknown as ExtensionAPI,
+				"reviewer",
+			),
+			false,
+		);
+		assert.equal(current.messages.length, 1);
 
 		const multiPart = getFinalOutput([
 			{
@@ -174,9 +204,20 @@ describe("subagent runner, utils, and rendering", () => {
 		assert.equal(resolveParallelConcurrency("google-vertex", "99"), 4);
 	});
 
-	it("passes --no-approve and -- separator, caps stderr, and settles cleanly on abort with lingering grandchild", async () => {
+	it("passes --no-approve, --no-mcp, --no-context-files, -- separator, usage, caps stderr, and settles cleanly on abort", async () => {
 		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-runner-test-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 		try {
+			const userAgentDir = path.join(tmp, "user-agent-dir");
+			fs.mkdirSync(path.join(userAgentDir, "agents"), { recursive: true });
+			const globalAgentsMd = path.join(userAgentDir, "AGENTS.md");
+			fs.writeFileSync(globalAgentsMd, "# Global AGENTS\n");
+			fs.writeFileSync(
+				path.join(userAgentDir, "agents", "open-user.md"),
+				"---\nname: open-user\ndescription: user agent without explicit tools\n---\nbody\n",
+			);
+			process.env.PI_CODING_AGENT_DIR = userAgentDir;
+
 			const argCapture = path.join(tmp, "args.json");
 			const fakePi = path.join(tmp, "fake-pi.mjs");
 			fs.writeFileSync(
@@ -194,18 +235,32 @@ if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
   process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "trailing" }] } }));
   setInterval(() => {}, 1000);
 } else {
-  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }] } }) + "\\n");
+  process.stdout.write(JSON.stringify({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      provider: "google-vertex",
+      model: "gemini-4-argon",
+      usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { total: 0.001 } },
+      content: [{ type: "text", text: "done" }]
+    }
+  }) + "\\n");
 }
 `,
 			);
 
-			const pi = { appendUsage() {} } as unknown as ExtensionAPI;
+			const usageRecords: Array<Record<string, unknown>> = [];
+			const pi = {
+				appendUsage(entry: Record<string, unknown>) {
+					usageRecords.push(entry);
+				},
+			} as unknown as ExtensionAPI;
 			const resolved = resolveAgent(tmp, "user", "research");
 			const makeDetails = (results: SingleResult[]) => ({ mode: "single" as const, results, isError: false });
 
 			const okRes = await runSingleAgent(
 				pi,
-				{},
+				{ model: "google-vertex/gemini-4-argon", thinkingLevel: "high", contextTrusted: false },
 				resolved,
 				"research",
 				"--not-a-flag",
@@ -218,15 +273,45 @@ if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
 			assert.equal(okRes.status, "completed");
 			const passedArgs = JSON.parse(fs.readFileSync(argCapture, "utf8")) as string[];
 			assert.ok(passedArgs.includes("--no-approve"), `missing --no-approve in ${passedArgs.join(" ")}`);
+			assert.ok(passedArgs.includes("--no-mcp"), `missing --no-mcp in ${passedArgs.join(" ")}`);
+			assert.ok(passedArgs.includes("--no-context-files"), `missing --no-context-files in ${passedArgs.join(" ")}`);
+			assert.ok(passedArgs.includes(globalAgentsMd), "untrusted run should still append global AGENTS.md");
+			assert.equal(passedArgs[passedArgs.indexOf("--exclude-tools") + 1], "subagent");
+			assert.equal(passedArgs[passedArgs.indexOf("--tools") + 1], "read,grep,find,ls");
+			assert.equal(passedArgs[passedArgs.indexOf("--model") + 1], "google-vertex/gemini-4-argon");
+			assert.equal(passedArgs[passedArgs.indexOf("--thinking") + 1], "high");
 			const sepIdx = passedArgs.indexOf("--");
 			assert.ok(sepIdx > 0 && passedArgs[sepIdx + 1] === "Task: --not-a-flag");
+			assert.equal(usageRecords.length, 1);
+			assert.equal(usageRecords[0]?.kind, "subagent");
+			assert.equal(usageRecords[0]?.note, "research");
+
+			// Trusted workspace omits --no-context-files; user agent without tools: still gets --no-mcp
+			const openUser = resolveAgent(tmp, "user", "open-user");
+			const openRes = await runSingleAgent(
+				pi,
+				{ contextTrusted: true },
+				openUser,
+				"open-user",
+				"check",
+				undefined,
+				undefined,
+				undefined,
+				makeDetails,
+				{ invocation: (args) => ({ command: process.execPath, args: [fakePi, ...args] }) },
+			);
+			assert.equal(openRes.status, "completed");
+			const openArgs = JSON.parse(fs.readFileSync(argCapture, "utf8")) as string[];
+			assert.ok(!openArgs.includes("--no-context-files"));
+			assert.ok(openArgs.includes("--no-mcp"));
+			assert.ok(!openArgs.includes("--tools"));
 
 			// Abort while grandchild holds inherited pipes open: must settle promptly without hanging
 			const abortCtrl = new AbortController();
 			const start = Date.now();
 			const abortedRes = await runSingleAgent(
 				pi,
-				{},
+				{ contextTrusted: true },
 				resolved,
 				"research",
 				"HANG_GRANDCHILD",
@@ -250,7 +335,7 @@ if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
 			// Timeout must kill hanging child and fail with timeout message
 			const timedOutRes = await runSingleAgent(
 				pi,
-				{},
+				{ contextTrusted: true },
 				resolved,
 				"research",
 				"HANG_GRANDCHILD",
@@ -267,11 +352,13 @@ if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
 			assert.equal(timedOutRes.status, "failed");
 			assert.match(timedOutRes.errorMessage ?? "", /timed out/i);
 		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
 	});
 
-	it("requires explicit UI approval for project agents even when isProjectTrusted() is true, enforces chain cap, and returns direct isError", async () => {
+	it("requires explicit UI approval with tool/model details, caches by content hash, executes modes, and cleans up on session_shutdown", async () => {
 		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-ext-"));
 		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 		try {
@@ -279,26 +366,51 @@ if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
 			fs.mkdirSync(path.join(tmp, ".git"), { recursive: true });
 			const projDir = path.join(tmp, ".pi", "agents");
 			fs.mkdirSync(projDir, { recursive: true });
-			fs.writeFileSync(path.join(projDir, "custom.md"), "---\nname: custom\ndescription: project agent\n---\nbody\n");
+			const customFile = path.join(projDir, "custom.md");
+			fs.writeFileSync(customFile, "---\nname: custom\ndescription: project agent\n---\nbody v1\n");
 			fs.writeFileSync(
 				path.join(projDir, "research.md"),
-				"---\nname: research\ndescription: shadows builtin\n---\nbody\n",
+				"---\nname: research\ndescription: shadows builtin\ntools: [read, bash]\nmodel: google-vertex/gemini-4-argon\n---\nbody\n",
+			);
+
+			const fakePi = path.join(tmp, "fake-pi-modes.mjs");
+			fs.writeFileSync(
+				fakePi,
+				`
+const taskArg = process.argv[process.argv.length - 1] || "";
+if (taskArg.includes("FAIL_ME")) {
+  process.stderr.write("boom task\\n");
+  process.exit(1);
+}
+if (taskArg.includes("WAIT_SHUTDOWN")) {
+  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "waiting" }] } }) + "\\n");
+  setInterval(() => {}, 1000);
+} else if (taskArg.includes("EMIT_DOLLAR")) {
+  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "val=$& $1" }] } }) + "\\n");
+} else {
+  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "echo:" + taskArg }] } }) + "\\n");
+}
+`,
 			);
 
 			const tools = new Map<string, ToolDefinition>();
-			const hooks: string[] = [];
+			const hooks = new Map<string, (...args: any[]) => any>();
 			const pi = {
-				on(event: string) {
-					hooks.push(event);
+				on(event: string, handler: (...args: any[]) => any) {
+					hooks.set(event, handler);
 				},
 				registerTool(tool: ToolDefinition) {
 					tools.set(tool.name, tool);
 				},
 				appendUsage() {},
 			} as unknown as ExtensionAPI;
-			subagentExtension(pi);
+			subagentExtension(pi, {
+				invocation: (args) => ({ command: process.execPath, args: [fakePi, ...args] }),
+				postExitGraceMs: 80,
+			});
 
-			assert.deepEqual(hooks, [], "should return isError directly without a tool_result hook");
+			assert.equal(hooks.has("tool_result"), false, "should return isError directly without a tool_result hook");
+			assert.equal(hooks.has("session_shutdown"), true, "should register session_shutdown for detached child cleanup");
 			const subagent = tools.get("subagent")!;
 
 			// Headless must fail closed for project-local agents even if ctx.isProjectTrusted() === true
@@ -312,7 +424,7 @@ if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
 			assert.equal(headlessBlocked.isError, true);
 			assert.match(headlessBlocked.content[0]?.text ?? "", /not approved/i);
 
-			// Interactive UI must prompt even when ctx.isProjectTrusted() === true, and flag shadowed built-ins
+			// Interactive UI must prompt even when ctx.isProjectTrusted() === true, and display tools/model/mcp + shadow warning
 			const confirmMessages: string[] = [];
 			const uiDenied = await subagent.execute(
 				"2",
@@ -334,7 +446,52 @@ if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
 			);
 			assert.equal(confirmMessages.length, 1);
 			assert.match(confirmMessages[0]!, /shadows built-in\/user agent/);
+			assert.match(confirmMessages[0]!, /tools: read, bash; model: google-vertex\/gemini-4-argon; mcp: disabled/);
 			assert.equal(uiDenied.isError, true);
+
+			// Approve project agent: second call hits cache without re-prompting; editing file invalidates cache
+			let approveCalls = 0;
+			const uiApproveCtx = makeCtx(tmp, {
+				hasUI: true,
+				isProjectTrusted: () => true,
+				ui: {
+					confirm: async (_title, message) => {
+						approveCalls++;
+						assert.match(message, /tools: read, grep, find, ls; model: inherit; mcp: disabled/);
+						return true;
+					},
+					notify: () => {},
+					theme: THEME,
+				},
+			});
+			const firstApproved = await subagent.execute(
+				"2a",
+				{ agent: "custom", task: "first", agentScope: "project" },
+				undefined,
+				undefined,
+				uiApproveCtx,
+			);
+			assert.equal(firstApproved.isError, undefined);
+			assert.equal(approveCalls, 1);
+			const cachedApproved = await subagent.execute(
+				"2a2",
+				{ agent: "custom", task: "second", agentScope: "project" },
+				undefined,
+				undefined,
+				uiApproveCtx,
+			);
+			assert.equal(cachedApproved.isError, undefined);
+			assert.equal(approveCalls, 1, "unchanged project agent must reuse approval cache");
+			fs.writeFileSync(customFile, "---\nname: custom\ndescription: project agent\n---\nbody v2\n");
+			const modifiedApproved = await subagent.execute(
+				"2a3",
+				{ agent: "custom", task: "third", agentScope: "project" },
+				undefined,
+				undefined,
+				uiApproveCtx,
+			);
+			assert.equal(modifiedApproved.isError, undefined);
+			assert.equal(approveCalls, 2, "edited project agent must re-prompt for approval");
 
 			// Unrecognized agentScope must fail closed rather than loading project agents
 			const badScope = await subagent.execute(
@@ -351,6 +508,87 @@ if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
 			const chainBlocked = await subagent.execute("3", { chain: tooLongChain }, undefined, undefined, makeCtx(tmp));
 			assert.equal(chainBlocked.isError, true);
 			assert.match(chainBlocked.content[0]?.text ?? "", /Too many chain steps/i);
+
+			// Chain execution preserves `$&` literally in `{previous}`, stops on step failure, and enforces MAX_CHAIN_TASK_BYTES
+			const chainOk = await subagent.execute(
+				"4",
+				{
+					chain: [
+						{ agent: "research", task: "EMIT_DOLLAR" },
+						{ agent: "research", task: "next={previous}" },
+					],
+				},
+				undefined,
+				undefined,
+				makeCtx(tmp),
+			);
+			assert.equal(chainOk.isError, undefined);
+			assert.match(chainOk.content[0]?.text ?? "", /next=val=\$& \$1/);
+
+			const chainFail = await subagent.execute(
+				"4b",
+				{
+					chain: [
+						{ agent: "research", task: "FAIL_ME" },
+						{ agent: "research", task: "never-runs" },
+					],
+				},
+				undefined,
+				undefined,
+				makeCtx(tmp),
+			);
+			assert.equal(chainFail.isError, true);
+			assert.equal((chainFail.details as any).results.length, 1);
+
+			const chainTooBig = await subagent.execute(
+				"4c",
+				{ chain: [{ agent: "research", task: "a".repeat(70 * 1024) }] },
+				undefined,
+				undefined,
+				makeCtx(tmp),
+			);
+			assert.equal(chainTooBig.isError, true);
+			assert.match(chainTooBig.content[0]?.text ?? "", /exceeds/i);
+
+			// Parallel execution propagates partial failure via direct isError
+			const parallelRes = await subagent.execute(
+				"5",
+				{
+					tasks: [
+						{ agent: "research", task: "ok-one" },
+						{ agent: "research", task: "FAIL_ME" },
+					],
+				},
+				undefined,
+				undefined,
+				makeCtx(tmp),
+			);
+			assert.equal(parallelRes.isError, true);
+			assert.match(parallelRes.content[0]?.text ?? "", /1\/2 succeeded/);
+
+			// session_shutdown aborts active detached subagent and resets cleanly for subsequent sessions
+			const shutdownPromise = subagent.execute(
+				"6",
+				{ agent: "research", task: "WAIT_SHUTDOWN" },
+				undefined,
+				(partial) => {
+					if (partial.content[0]?.text === "waiting") hooks.get("session_shutdown")?.();
+				},
+				makeCtx(tmp),
+			);
+			const shutdownRes = await shutdownPromise;
+			assert.equal(shutdownRes.isError, true);
+			assert.equal((shutdownRes.details as any).results[0].status, "aborted");
+
+			const postShutdown = await subagent.execute(
+				"7",
+				{ agent: "research", task: "after-new-session" },
+				undefined,
+				undefined,
+				makeCtx(tmp),
+			);
+			assert.equal(postShutdown.isError, undefined);
+			assert.match(postShutdown.content[0]?.text ?? "", /after-new-session/);
 		} finally {
 			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;

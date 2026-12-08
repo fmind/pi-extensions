@@ -5,8 +5,6 @@
  * context window. Supports single, parallel, and chain modes over JSON mode output.
  */
 
-import { createHash } from "node:crypto";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
@@ -32,6 +30,7 @@ import {
 	type DispatchDefaults,
 	type OnUpdateCallback,
 	type ResolvedAgent,
+	type RunAgentOptions,
 	resolveAgent,
 	runSingleAgent,
 	truncateModelOutput,
@@ -48,7 +47,8 @@ import {
 const PARALLEL_TOTAL_BUDGET_BYTES = 48 * 1024;
 const MIN_PARALLEL_TASK_BYTES = 4 * 1024;
 const VALID_SCOPES = new Set<AgentScope>(["user", "project", "both"]);
-const CONTROL_OR_ANSI_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))|[\x00-\x1f\x7f-\x9f]/g;
+const CONTROL_OR_ANSI_RE =
+	/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))|[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 function sanitizePromptLine(text: string): string {
 	return text.replace(CONTROL_OR_ANSI_RE, " ").replace(/\s+/g, " ").trim();
@@ -87,10 +87,26 @@ const SubagentParams = Type.Object({
 	cwd: Type.Optional(Type.String({ description: "Working directory inside the workspace (single mode)" })),
 });
 
-export default function (pi: ExtensionAPI) {
+export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = {}) {
 	// Session cache of interactively approved project-local agents keyed by realPath -> content SHA-256.
 	// Never rely on ctx.isProjectTrusted(), because Pi does not include .pi/agents/ in its trust triggers.
 	const approvedProjectAgents = new Map<string, string>();
+	const activePids = new Set<number>();
+	let sessionAbort = new AbortController();
+
+	pi.on("session_shutdown", () => {
+		const prev = sessionAbort;
+		sessionAbort = new AbortController();
+		prev.abort();
+		for (const pid of activePids) {
+			try {
+				if (process.platform !== "win32") process.kill(-pid, "SIGTERM");
+				else process.kill(pid, "SIGTERM");
+			} catch {
+				/* process group already gone */
+			}
+		}
+	});
 
 	async function confirmProjectScopedAgents(
 		ctx: ExtensionContext,
@@ -103,15 +119,10 @@ export default function (pi: ExtensionAPI) {
 		for (const resolved of selectedAgents) {
 			const agent = resolved.agent;
 			if (agent?.source !== "project") continue;
-			let realPath: string;
-			let digest: string;
-			try {
-				if (!fs.lstatSync(agent.filePath).isFile()) return false;
-				realPath = fs.realpathSync(agent.filePath);
-				digest = createHash("sha256").update(fs.readFileSync(realPath, "utf8")).digest("hex");
-			} catch {
-				return false;
-			}
+			// Reuse canonical path and SHA-256 captured at parse time to avoid TOCTOU re-reads.
+			const realPath = agent.realPath;
+			const digest = agent.contentSha256;
+			if (!realPath || !digest) return false;
 			if (seenPaths.has(realPath)) continue;
 			seenPaths.add(realPath);
 			if (approvedProjectAgents.get(realPath) === digest) continue;
@@ -122,7 +133,10 @@ export default function (pi: ExtensionAPI) {
 		const sources = pending
 			.map(({ agent, realPath, shadowsUserAgent }) => {
 				const shadowNote = shadowsUserAgent ? " [shadows built-in/user agent]" : "";
-				return `- ${sanitizePromptLine(agent.name)}${shadowNote}: ${sanitizePromptLine(realPath)}`;
+				const toolsLabel = agent.tools?.length ? agent.tools.join(", ") : "default";
+				const mcpLabel = agent.tools?.some((t) => t.startsWith("mcp__")) ? "enabled" : "disabled";
+				const modelLabel = agent.model ?? "inherit";
+				return `- ${sanitizePromptLine(agent.name)}${shadowNote}: ${sanitizePromptLine(realPath)} (tools: ${sanitizePromptLine(toolsLabel)}; model: ${sanitizePromptLine(modelLabel)}; mcp: ${mcpLabel})`;
 			})
 			.join("\n");
 		const approved = await ctx.ui.confirm(
@@ -141,7 +155,7 @@ export default function (pi: ExtensionAPI) {
 		label: "Subagent",
 		description: [
 			"Delegate tasks to specialized subagents with isolated context.",
-			"Built-in agents: research (read-only codebase/docs) and worker (scoped edits/tests), plus user reviewers in",
+			"Built-in agents: research (read-only codebase) and worker (scoped edits/tests), plus user reviewers in",
 			`${path.join(getAgentDir(), "agents")} (fmind-review-*).`,
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
 			`Default agent scope is "user". To include project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
@@ -169,9 +183,13 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 			const agentScope = rawScope as AgentScope;
+			const currentSessionAbort = sessionAbort;
+			const runSignal = signal ? AbortSignal.any([signal, currentSessionAbort.signal]) : currentSessionAbort.signal;
+			const runOptions: RunAgentOptions = { ...defaultRunOptions, activePids };
 			const dispatchDefaults: DispatchDefaults = {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				thinkingLevel: ctx.thinkingLevel,
+				contextTrusted: ctx.isProjectTrusted(),
 			};
 			const hasChain = (params.chain?.length ?? 0) > 0;
 			const hasTasks = (params.tasks?.length ?? 0) > 0;
@@ -218,7 +236,7 @@ export default function (pi: ExtensionAPI) {
 			const selected = hasChain ? resolvedChain : hasTasks ? resolvedTasks : resolvedSingle ? [resolvedSingle] : [];
 			if (selected.some((r) => r.agent?.source === "project")) {
 				const userAgentNames = new Set(discoverAgents(ctx.cwd, "user").agents.map((a) => a.name));
-				if (!(await confirmProjectScopedAgents(ctx, selected, userAgentNames, signal))) {
+				if (!(await confirmProjectScopedAgents(ctx, selected, userAgentNames, runSignal))) {
 					return {
 						content: [{ type: "text", text: "Canceled: project-local agents not approved." }],
 						details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single", true)([]),
@@ -261,9 +279,10 @@ export default function (pi: ExtensionAPI) {
 						step.agent,
 						expandedTask,
 						i + 1,
-						signal,
+						runSignal,
 						chainUpdate,
 						makeDetails("chain"),
+						runOptions,
 					);
 					results.push(result);
 					if (isFailedResult(result)) {
@@ -309,7 +328,7 @@ export default function (pi: ExtensionAPI) {
 						t.agent,
 						t.task,
 						undefined,
-						signal,
+						runSignal,
 						(partial) => {
 							if (partial.details?.results[0]) {
 								allResults[index] = partial.details.results[0];
@@ -317,6 +336,7 @@ export default function (pi: ExtensionAPI) {
 							}
 						},
 						makeDetails("parallel"),
+						runOptions,
 					);
 					allResults[index] = result;
 					emitParallelUpdate();
@@ -353,9 +373,10 @@ export default function (pi: ExtensionAPI) {
 				params.agent!,
 				params.task!,
 				undefined,
-				signal,
+				runSignal,
 				onUpdate,
 				makeDetails("single"),
+				runOptions,
 			);
 			const failed = isFailedResult(result);
 			const text = failed

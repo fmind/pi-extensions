@@ -2,6 +2,7 @@
  * Agent discovery and configuration
  */
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
@@ -16,13 +17,16 @@ export interface AgentConfig {
 	systemPrompt: string;
 	source: "user" | "project";
 	filePath: string;
+	realPath?: string;
+	contentSha256?: string;
 }
 
 export interface AgentDiscoveryResult {
 	agents: AgentConfig[];
 	projectAgentsDir: string | null;
-	projectRoot: string | null;
 }
+
+const DEFAULT_PROJECT_AGENT_TOOLS: readonly string[] = ["read", "grep", "find", "ls"];
 
 const VALID_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const VALID_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
@@ -115,10 +119,12 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 		if (source === "project" ? !entry.isFile() : !entry.isFile() && !entry.isSymbolicLink()) continue;
 
 		const filePath = path.join(dir, entry.name);
+		let resolvedFilePath: string | undefined;
 		if (source === "project") {
 			try {
 				if (!fs.lstatSync(filePath).isFile()) continue;
-				if (!realDir || !isStrictlyInside(realDir, fs.realpathSync(filePath))) continue;
+				resolvedFilePath = fs.realpathSync(filePath);
+				if (!realDir || !isStrictlyInside(realDir, resolvedFilePath)) continue;
 			} catch {
 				continue;
 			}
@@ -126,10 +132,11 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 
 		let content: string;
 		try {
-			content = fs.readFileSync(filePath, "utf-8");
+			content = fs.readFileSync(resolvedFilePath ?? filePath, "utf-8");
 		} catch {
 			continue;
 		}
+		const contentSha256 = createHash("sha256").update(content).digest("hex");
 
 		let frontmatter: AgentFrontmatter;
 		let body: string;
@@ -151,15 +158,19 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 		if (parsedTools.invalid || parsedModel.invalid) {
 			continue;
 		}
+		// Project-local agents that omit `tools:` default to read-only tools instead of inheriting bash/write/codemode.
+		const tools = parsedTools.tools ?? (source === "project" ? [...DEFAULT_PROJECT_AGENT_TOOLS] : undefined);
 
 		agents.push({
 			name: frontmatter.name,
 			description: frontmatter.description,
-			tools: parsedTools.tools,
+			tools,
 			model: parsedModel.model,
 			systemPrompt: body,
 			source,
 			filePath,
+			realPath: resolvedFilePath,
+			contentSha256,
 		});
 	}
 
@@ -176,7 +187,7 @@ function findGitRoot(cwd: string): string | null {
 	}
 }
 
-function findNearestProjectAgentsDir(cwd: string): { projectAgentsDir: string | null; projectRoot: string } {
+function findNearestProjectAgentsDir(cwd: string): string | null {
 	const resolvedCwd = path.resolve(cwd);
 	const boundary = findGitRoot(resolvedCwd) ?? resolvedCwd;
 	let currentDir = resolvedCwd;
@@ -184,11 +195,11 @@ function findNearestProjectAgentsDir(cwd: string): { projectAgentsDir: string | 
 		const configDir = path.join(currentDir, CONFIG_DIR_NAME);
 		const candidate = path.join(configDir, "agents");
 		if (isRealDirectory(configDir, false) && isRealDirectory(candidate, false)) {
-			return { projectAgentsDir: candidate, projectRoot: boundary };
+			return candidate;
 		}
-		if (currentDir === boundary) return { projectAgentsDir: null, projectRoot: boundary };
+		if (currentDir === boundary) return null;
 		const parentDir = path.dirname(currentDir);
-		if (parentDir === currentDir) return { projectAgentsDir: null, projectRoot: boundary };
+		if (parentDir === currentDir) return null;
 		currentDir = parentDir;
 	}
 }
@@ -196,12 +207,12 @@ function findNearestProjectAgentsDir(cwd: string): { projectAgentsDir: string | 
 export const BUILTIN_USER_AGENTS: readonly AgentConfig[] = [
 	{
 		name: "research",
-		description: "Read-only codebase and documentation researcher returning concise findings with path:line citations.",
-		tools: ["read", "grep", "find", "ls", "web_fetch"],
+		description: "Read-only air-gapped codebase researcher returning concise findings with path:line citations.",
+		tools: ["read", "grep", "find", "ls"],
 		systemPrompt: [
-			"# Codebase & Docs Researcher",
+			"# Codebase Researcher",
 			"",
-			"Investigate the delegated question thoroughly without editing files or running shell commands.",
+			"Investigate the delegated question thoroughly without editing files, running shell commands, or accessing the network.",
 			"Return a concise, structured summary backed by exact `path:line` references, symbol names, and verified facts.",
 			"Flag any missing files or unverified assumptions explicitly.",
 		].join("\n"),
@@ -226,10 +237,10 @@ export const BUILTIN_USER_AGENTS: readonly AgentConfig[] = [
 
 export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryResult {
 	const userDir = path.join(getAgentDir(), "agents");
-	const { projectAgentsDir, projectRoot } = findNearestProjectAgentsDir(cwd);
+	const projectAgentsDir = findNearestProjectAgentsDir(cwd);
 
 	if (scope !== "user" && scope !== "project" && scope !== "both") {
-		return { agents: [], projectAgentsDir, projectRoot };
+		return { agents: [], projectAgentsDir };
 	}
 
 	const userAgents = scope === "project" ? [] : loadAgentsFromDir(userDir, "user");
@@ -249,5 +260,5 @@ export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryRe
 		for (const agent of projectAgents) agentMap.set(agent.name, agent);
 	}
 
-	return { agents: Array.from(agentMap.values()), projectAgentsDir, projectRoot };
+	return { agents: Array.from(agentMap.values()), projectAgentsDir };
 }

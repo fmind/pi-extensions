@@ -72,8 +72,10 @@ describe("guard extension", () => {
 					'tool, inp = req["tool"], req["input"]',
 					'if tool == "read" and inp.get("path") == "README.md":',
 					'    out = {"decision": "allow"}',
-					'elif tool in ("write", "ls") and inp.get("path") == "src":',
+					'elif tool == "bash" and inp.get("command") == "mkdir -p ." and inp.get("cwd") == "src":',
 					'    out = {"decision": "allow"}',
+					'elif tool == "bash" and inp.get("command") == "mkdir -p ." and inp.get("cwd") in (".agents", ".copilot"):',
+					'    out = {"decision": "deny", "label": f"write-capable directory overlaps protected harness config/hook path: {inp.get(\'cwd\')}", "reason": "Blocked bash command (write overlap)"}',
 					'elif tool == "bash" and inp.get("command") == "git reset --hard HEAD":',
 					'    out = {"decision": "confirm", "label": "git reset --hard", "preview": "git reset --hard HEAD"}',
 					"else:",
@@ -149,6 +151,17 @@ describe("guard extension", () => {
 				headless,
 			);
 			assert.equal(subParallelBlocked?.block, true);
+			const subWriteOverlapBlocked = await handler(
+				{ toolName: "subagent", input: { agent: "worker", task: "x", cwd: ".agents" } },
+				headless,
+			);
+			assert.equal(subWriteOverlapBlocked?.block, true);
+			assert.match(subWriteOverlapBlocked.reason, /Blocked subagent cwd:.*write-capable directory overlaps/i);
+			const subChainBlocked = await handler(
+				{ toolName: "subagent", input: { chain: [{ agent: "worker", task: "x", cwd: ".copilot" }] } },
+				headless,
+			);
+			assert.equal(subChainBlocked?.block, true);
 			const subBadCwdType = await handler(
 				{ toolName: "subagent", input: { agent: "worker", task: "x", cwd: 123 } },
 				headless,
@@ -190,6 +203,18 @@ describe("guard extension", () => {
 			});
 			assert.equal(timeoutRes.decision, "deny");
 			assert.match(timeoutRes.reason ?? "", /timed out/i);
+
+			// In-flight abort kills running slow guard promptly and fails closed
+			const inFlightCtrl = new AbortController();
+			const abortStart = Date.now();
+			setTimeout(() => inFlightCtrl.abort(), 60);
+			const inFlightRes = await evaluateGuard("read", { path: "README.md" }, tmp, inFlightCtrl.signal, {
+				scriptPath: slowGuard,
+				timeoutMs: 5_000,
+			});
+			assert.equal(inFlightRes.decision, "deny");
+			assert.match(inFlightRes.reason ?? "", /aborted/i);
+			assert.ok(Date.now() - abortStart < 2_000, "in-flight abort must settle promptly");
 
 			// Pre-aborted signal fails closed immediately
 			process.env.FMIND_GUARD_PY = stubGuard;

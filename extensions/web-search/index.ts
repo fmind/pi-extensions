@@ -11,14 +11,10 @@ import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { fetchPinnedHttps, htmlToReadableText, type PinnedResponse, resolvePublicHttpsTarget } from "./fetch.ts";
+import { DEFAULT_FETCH_TIMEOUT_MS, executeWebFetch } from "./fetch.ts";
 
 const DEFAULT_MODEL = "gemini-3.8-flash";
 const TOKEN_TTL_MS = 45 * 60 * 1000;
-const REQUEST_TIMEOUT_MS = 30_000;
-const MAX_FETCH_BYTES = 512 * 1024;
-const MAX_FETCH_CHARS = 24_000;
-const MAX_REDIRECTS = 5;
 const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 
 interface CachedValue<T> {
@@ -204,7 +200,7 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+			const timeoutSignal = AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS);
 			const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
 			let response: Response;
@@ -341,95 +337,7 @@ export default function (pi: ExtensionAPI) {
 			maxChars: Type.Optional(Type.Number({ description: "Maximum characters to return (default 16000, max 24000)" })),
 		}),
 		async execute(_toolCallId, params, signal) {
-			let currentUrl: URL;
-			try {
-				currentUrl = new URL(params.url);
-			} catch {
-				return {
-					content: [{ type: "text", text: `Invalid URL: ${params.url}` }],
-					details: { error: "invalid_url", isError: true },
-					isError: true,
-				};
-			}
-
-			const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-			const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-			let response: PinnedResponse | undefined;
-			for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-				const validated = await resolvePublicHttpsTarget(currentUrl, undefined, combinedSignal);
-				if (validated.error || !validated.targets || validated.targets.length === 0) {
-					const reason = validated.error ?? "web_fetch only allows public https:// URLs.";
-					return {
-						content: [{ type: "text", text: hop > 0 ? `Blocked redirect: ${reason}` : reason }],
-						details: { error: hop > 0 ? "blocked_redirect" : "blocked_url", isError: true },
-						isError: true,
-					};
-				}
-				try {
-					response = await fetchPinnedHttps(currentUrl, validated.targets, combinedSignal, MAX_FETCH_BYTES);
-				} catch (error) {
-					const msg = error instanceof Error ? error.message : String(error);
-					return {
-						content: [{ type: "text", text: `web_fetch failed: ${msg}` }],
-						details: { error: "fetch_failed", isError: true },
-						isError: true,
-					};
-				}
-				if (response.status >= 300 && response.status < 400 && response.location) {
-					if (hop === MAX_REDIRECTS) {
-						return {
-							content: [{ type: "text", text: `web_fetch exceeded ${MAX_REDIRECTS} redirects.` }],
-							details: { error: "too_many_redirects", isError: true },
-							isError: true,
-						};
-					}
-					try {
-						currentUrl = new URL(response.location, currentUrl);
-					} catch {
-						return {
-							content: [{ type: "text", text: "web_fetch received an invalid redirect URL." }],
-							details: { error: "blocked_redirect", isError: true },
-							isError: true,
-						};
-					}
-					continue;
-				}
-				break;
-			}
-			if (!response) {
-				return {
-					content: [{ type: "text", text: "web_fetch failed: no response received." }],
-					details: { error: "no_response", isError: true },
-					isError: true,
-				};
-			}
-			const finalUrl = currentUrl;
-			if (response.status < 200 || response.status >= 300) {
-				return {
-					content: [{ type: "text", text: `web_fetch failed: HTTP ${response.status} for ${finalUrl.toString()}` }],
-					details: { status: response.status, isError: true },
-					isError: true,
-				};
-			}
-
-			const raw = response.body;
-			const contentType = response.contentType;
-			const cleaned = contentType.includes("html") ? htmlToReadableText(raw) : raw.trim();
-			const requestedMax = Number.isFinite(params.maxChars) ? (params.maxChars as number) : 16_000;
-			const cap = Math.max(1000, Math.min(MAX_FETCH_CHARS, Math.round(requestedMax)));
-			const charTruncated = cleaned.length > cap;
-			const truncated = response.truncated || charTruncated;
-			let body = charTruncated ? cleaned.slice(0, cap) : cleaned;
-			if (charTruncated) {
-				body += `\n\n[truncated at ${cap} chars]`;
-			} else if (response.truncated) {
-				body += `\n\n[truncated at ${MAX_FETCH_BYTES} bytes]`;
-			}
-
-			return {
-				content: [{ type: "text", text: `URL: ${finalUrl.toString()}\n\n${body}` }],
-				details: { url: finalUrl.toString(), chars: body.length, truncated, contentType },
-			};
+			return executeWebFetch(params.url, params.maxChars, signal);
 		},
 		renderCall(args, theme) {
 			const url = args?.url || "...";

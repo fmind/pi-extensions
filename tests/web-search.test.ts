@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
+	executeWebFetch,
 	fetchPinnedHttps,
 	htmlToReadableText,
 	isPrivateHost,
@@ -163,9 +164,11 @@ describe("web-search SSRF and HTML helpers", () => {
 		assert.equal(lookupStarted, true);
 		assert.ok(aborted.error);
 
-		// Custom lookup passes all validated targets when opts.all is requested
+		// Custom lookup passes all validated targets when opts.all is requested and disables globalAgent proxy bypass
 		let capturedAll: unknown;
+		let capturedAgent: unknown;
 		const captureReq = ((opts: https.RequestOptions, onRes?: (res: https.IncomingMessage) => void) => {
+			capturedAgent = opts.agent;
 			const req = new EventEmitter() as any;
 			req.end = () => {
 				opts.lookup?.("example.com", { all: true }, (_err, addrs) => {
@@ -193,7 +196,96 @@ describe("web-search SSRF and HTML helpers", () => {
 		);
 		assert.equal(fetched.body, "ok");
 		assert.equal(fetched.truncated, false);
+		assert.equal(capturedAgent, false);
 		assert.deepEqual(capturedAll, ok.targets);
+	});
+
+	it("follows validated relative redirects, blocks SSRF redirects, enforces hop cap, handles Text/HTML, and truncates", async () => {
+		const publicLookup = async (host: string) => {
+			if (host === "evil-rebind.example") return [{ address: "127.0.0.1", family: 4 }];
+			return [{ address: "93.184.216.34", family: 4 }];
+		};
+		const makeMockReq = (
+			handler: (
+				urlPath: string,
+				hostname: string,
+			) => { status: number; headers?: Record<string, string | undefined>; body?: string },
+		) =>
+			((opts: https.RequestOptions, onRes?: (res: https.IncomingMessage) => void) => {
+				const req = new EventEmitter() as any;
+				req.end = () => {
+					const reply = handler(opts.path ?? "/", opts.hostname ?? "");
+					const res = new EventEmitter() as any;
+					res.statusCode = reply.status;
+					res.headers = reply.headers ?? {};
+					res.complete = true;
+					res.resume = () => res;
+					res.destroy = () => res;
+					onRes?.(res);
+					if (reply.body) res.emit("data", Buffer.from(reply.body));
+					res.emit("end");
+				};
+				return req;
+			}) as unknown as typeof https.request;
+
+		// Multi-hop relative redirect + case-insensitive Text/HTML readability conversion + maxChars floor/truncation
+		const ok = await executeWebFetch("https://docs.example/start", 500, undefined, {
+			lookupFn: publicLookup as any,
+			requestFn: makeMockReq((p) => {
+				if (p === "/start") return { status: 302, headers: { location: "/final?page=1" } };
+				return {
+					status: 200,
+					headers: { "content-type": "Text/HTML; charset=UTF-8" },
+					body: `<script>alert(1)</script><h1>Guide</h1><p>${"a".repeat(1200)}</p>`,
+				};
+			}),
+		});
+		assert.equal(ok.isError, undefined);
+		assert.equal(ok.details.url, "https://docs.example/final?page=1");
+		assert.equal(ok.details.truncated, true);
+		assert.match(ok.content[0]?.text ?? "", /Guide/);
+		assert.doesNotMatch(ok.content[0]?.text ?? "", /alert\(1\)/);
+		assert.match(ok.content[0]?.text ?? "", /\[truncated at 1000 chars\]/);
+
+		// Redirect to private-resolving host must fail closed on hop > 0
+		const ssrfRedirect = await executeWebFetch("https://docs.example/start", undefined, undefined, {
+			lookupFn: publicLookup as any,
+			requestFn: makeMockReq(() => ({
+				status: 302,
+				headers: { location: "https://evil-rebind.example/secret" },
+			})),
+		});
+		assert.equal(ssrfRedirect.isError, true);
+		assert.equal(ssrfRedirect.details.error, "blocked_redirect");
+		assert.match(ssrfRedirect.content[0]?.text ?? "", /Blocked redirect/);
+
+		// Redirect downgrade to http:// must fail closed
+		const httpDowngrade = await executeWebFetch("https://docs.example/start", undefined, undefined, {
+			lookupFn: publicLookup as any,
+			requestFn: makeMockReq(() => ({
+				status: 301,
+				headers: { location: "http://docs.example/insecure" },
+			})),
+		});
+		assert.equal(httpDowngrade.isError, true);
+		assert.equal(httpDowngrade.details.error, "blocked_redirect");
+
+		// Exceeding redirect cap must fail closed
+		const tooMany = await executeWebFetch("https://docs.example/loop", undefined, undefined, {
+			lookupFn: publicLookup as any,
+			maxRedirects: 2,
+			requestFn: makeMockReq(() => ({ status: 302, headers: { location: "/loop" } })),
+		});
+		assert.equal(tooMany.isError, true);
+		assert.equal(tooMany.details.error, "too_many_redirects");
+
+		// Non-2xx status must return direct isError
+		const notFound = await executeWebFetch("https://docs.example/missing", undefined, undefined, {
+			lookupFn: publicLookup as any,
+			requestFn: makeMockReq(() => ({ status: 404, headers: { "content-type": "text/plain" }, body: "nope" })),
+		});
+		assert.equal(notFound.isError, true);
+		assert.equal(notFound.details.status, 404);
 	});
 
 	it("destroys 3xx redirect streams safely, rejects incomplete close, and flags byte truncation", async () => {
@@ -412,6 +504,116 @@ describe("web-search extension registration and auth", () => {
 				if (v === undefined) delete process.env[k];
 				else process.env[k] = v;
 			}
+		}
+	});
+
+	it("authenticates via Vertex AI ADC with quota project, reports usage, deduplicates citations, and invalidates token cache on 401", async () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-vertex-test-"));
+		const origFetch = globalThis.fetch;
+		const envBackup = {
+			GOOGLE_CLOUD_PROJECT: process.env.GOOGLE_CLOUD_PROJECT,
+			GCLOUD_PROJECT: process.env.GCLOUD_PROJECT,
+			ANTIGRAVITY_CLOUD_PROJECT: process.env.ANTIGRAVITY_CLOUD_PROJECT,
+			GOOGLE_CLOUD_LOCATION: process.env.GOOGLE_CLOUD_LOCATION,
+			GOOGLE_CLOUD_QUOTA_PROJECT: process.env.GOOGLE_CLOUD_QUOTA_PROJECT,
+			GOOGLE_APPLICATION_CREDENTIALS: process.env.GOOGLE_APPLICATION_CREDENTIALS,
+			GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+		};
+		try {
+			const adcFile = path.join(tmp, "adc.json");
+			fs.writeFileSync(adcFile, JSON.stringify({ quota_project_id: "quota-proj-1" }));
+			delete process.env.GOOGLE_CLOUD_PROJECT;
+			delete process.env.GCLOUD_PROJECT;
+			delete process.env.ANTIGRAVITY_CLOUD_PROJECT;
+			delete process.env.GOOGLE_CLOUD_QUOTA_PROJECT;
+			process.env.GOOGLE_CLOUD_LOCATION = "europe-west1";
+			process.env.GOOGLE_APPLICATION_CREDENTIALS = adcFile;
+			delete process.env.GEMINI_API_KEY;
+
+			let tokenCalls = 0;
+			const usageRecords: Array<Record<string, unknown>> = [];
+			const tools = new Map<string, ToolDefinition>();
+			const pi = {
+				on() {},
+				registerTool(tool: ToolDefinition) {
+					tools.set(tool.name, tool);
+				},
+				appendUsage(entry: Record<string, unknown>) {
+					usageRecords.push(entry);
+				},
+				async exec(_cmd: string, args?: string[]) {
+					if (args?.includes("print-access-token")) {
+						tokenCalls++;
+						return { code: 0, stdout: `tok-${tokenCalls}\n`, stderr: "" };
+					}
+					return { code: 1, stdout: "", stderr: "unexpected" };
+				},
+			} as unknown as ExtensionAPI;
+			webSearchExtension(pi);
+			const webSearch = tools.get("web_search")!;
+
+			let fetchCalls = 0;
+			const seenUrls: string[] = [];
+			const seenHeaders: Array<Record<string, string>> = [];
+			(globalThis as any).fetch = async (url: string, init?: { headers?: Record<string, string> }) => {
+				fetchCalls++;
+				seenUrls.push(url);
+				seenHeaders.push(init?.headers ?? {});
+				if (fetchCalls === 1) {
+					return {
+						ok: false,
+						status: 401,
+						text: async () => JSON.stringify({ error: { message: "token expired" } }),
+					};
+				}
+				return {
+					ok: true,
+					status: 200,
+					text: async () =>
+						JSON.stringify({
+							candidates: [
+								{
+									content: { parts: [{ text: "Vertex grounded answer" }] },
+									groundingMetadata: {
+										webSearchQueries: ["pi docs"],
+										groundingChunks: [
+											{ web: { uri: "https://pi.dev/docs", title: "Pi Docs" } },
+											{ web: { uri: "https://pi.dev/docs", title: "Duplicate" } },
+										],
+									},
+								},
+							],
+							usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 8, totalTokenCount: 20 },
+						}),
+				};
+			};
+
+			// First call gets 401 -> clears cached token
+			const expired = await webSearch.execute("v1", { query: "pi" }, undefined, undefined, makeCtx());
+			assert.equal(expired.isError, true);
+			assert.equal(tokenCalls, 1);
+			assert.equal(seenHeaders[0]?.Authorization, "Bearer tok-1");
+			assert.equal(seenHeaders[0]?.["x-goog-user-project"], "quota-proj-1");
+			assert.match(seenUrls[0]!, /^https:\/\/europe-west1-aiplatform\.googleapis\.com\/v1\/projects\/quota-proj-1\//);
+
+			// Second call must fetch a fresh token, deduplicate citations, and call pi.appendUsage
+			const ok = await webSearch.execute("v2", { query: "pi" }, undefined, undefined, makeCtx());
+			assert.equal(ok.isError, undefined);
+			assert.equal(tokenCalls, 2);
+			assert.equal(seenHeaders[1]?.Authorization, "Bearer tok-2");
+			assert.equal((ok.details as any).sourceCount, 1);
+			assert.match(ok.content[0]?.text ?? "", /\[Pi Docs\]\(https:\/\/pi\.dev\/docs\)/);
+			assert.doesNotMatch(ok.content[0]?.text ?? "", /Duplicate/);
+			assert.equal(usageRecords.length, 1);
+			assert.equal(usageRecords[0]?.kind, "web_search");
+			assert.equal(usageRecords[0]?.provider, "google-vertex");
+		} finally {
+			(globalThis as any).fetch = origFetch;
+			for (const [k, v] of Object.entries(envBackup)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+			fs.rmSync(tmp, { recursive: true, force: true });
 		}
 	});
 });

@@ -151,6 +151,7 @@ declare module "node:https" {
 		port?: number | string;
 		path?: string;
 		method?: string;
+		agent?: boolean | unknown;
 		servername?: string;
 		headers?: Record<string, string>;
 		signal?: AbortSignal;

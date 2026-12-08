@@ -6,6 +6,11 @@ import { lookup } from "node:dns/promises";
 import * as https from "node:https";
 import { isIP } from "node:net";
 
+export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+export const MAX_FETCH_BYTES = 512 * 1024;
+export const MAX_FETCH_CHARS = 24_000;
+export const MAX_REDIRECTS = 5;
+
 function isPrivateIPv4(ipv4: string): boolean {
 	const parts = ipv4.split(".").map(Number);
 	if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
@@ -309,6 +314,8 @@ export function fetchPinnedHttps(
 				port: url.port || 443,
 				path: `${url.pathname}${url.search}`,
 				method: "GET",
+				// Bypass globalAgent so NODE_USE_ENV_PROXY / HTTPS_PROXY cannot circumvent pinned DNS lookup.
+				agent: false,
 				servername: isIP(hostname) ? undefined : hostname,
 				headers: {
 					Accept: "text/markdown, text/plain, text/html;q=0.9, application/json;q=0.8",
@@ -378,4 +385,118 @@ export function fetchPinnedHttps(
 		req.on("error", fail);
 		req.end();
 	});
+}
+
+export interface WebFetchOptions {
+	lookupFn?: typeof lookup;
+	requestFn?: typeof https.request;
+	timeoutMs?: number;
+	maxBytes?: number;
+	maxRedirects?: number;
+}
+
+export interface WebFetchResult {
+	content: Array<{ type: "text"; text: string }>;
+	details: Record<string, unknown>;
+	isError?: boolean;
+}
+
+export async function executeWebFetch(
+	rawUrl: string,
+	maxChars?: number,
+	signal?: AbortSignal,
+	options: WebFetchOptions = {},
+): Promise<WebFetchResult> {
+	let currentUrl: URL;
+	try {
+		currentUrl = new URL(rawUrl);
+	} catch {
+		return {
+			content: [{ type: "text", text: `Invalid URL: ${rawUrl}` }],
+			details: { error: "invalid_url", isError: true },
+			isError: true,
+		};
+	}
+
+	const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+	const maxBytes = options.maxBytes ?? MAX_FETCH_BYTES;
+	const maxRedirects = options.maxRedirects ?? MAX_REDIRECTS;
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+	let response: PinnedResponse | undefined;
+	for (let hop = 0; hop <= maxRedirects; hop++) {
+		const validated = await resolvePublicHttpsTarget(currentUrl, options.lookupFn, combinedSignal);
+		if (validated.error || !validated.targets || validated.targets.length === 0) {
+			const reason = validated.error ?? "web_fetch only allows public https:// URLs.";
+			return {
+				content: [{ type: "text", text: hop > 0 ? `Blocked redirect: ${reason}` : reason }],
+				details: { error: hop > 0 ? "blocked_redirect" : "blocked_url", isError: true },
+				isError: true,
+			};
+		}
+		try {
+			response = await fetchPinnedHttps(currentUrl, validated.targets, combinedSignal, maxBytes, options.requestFn);
+		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
+			return {
+				content: [{ type: "text", text: `web_fetch failed: ${msg}` }],
+				details: { error: "fetch_failed", isError: true },
+				isError: true,
+			};
+		}
+		if (response.status >= 300 && response.status < 400 && response.location) {
+			if (hop === maxRedirects) {
+				return {
+					content: [{ type: "text", text: `web_fetch exceeded ${maxRedirects} redirects.` }],
+					details: { error: "too_many_redirects", isError: true },
+					isError: true,
+				};
+			}
+			try {
+				currentUrl = new URL(response.location, currentUrl);
+			} catch {
+				return {
+					content: [{ type: "text", text: "web_fetch received an invalid redirect URL." }],
+					details: { error: "blocked_redirect", isError: true },
+					isError: true,
+				};
+			}
+			continue;
+		}
+		break;
+	}
+	if (!response) {
+		return {
+			content: [{ type: "text", text: "web_fetch failed: no response received." }],
+			details: { error: "no_response", isError: true },
+			isError: true,
+		};
+	}
+	const finalUrl = currentUrl;
+	if (response.status < 200 || response.status >= 300) {
+		return {
+			content: [{ type: "text", text: `web_fetch failed: HTTP ${response.status} for ${finalUrl.toString()}` }],
+			details: { status: response.status, isError: true },
+			isError: true,
+		};
+	}
+
+	const raw = response.body;
+	const contentType = response.contentType;
+	const cleaned = contentType.toLowerCase().includes("html") ? htmlToReadableText(raw) : raw.trim();
+	const requestedMax = Number.isFinite(maxChars) ? (maxChars as number) : 16_000;
+	const cap = Math.max(1000, Math.min(MAX_FETCH_CHARS, Math.round(requestedMax)));
+	const charTruncated = cleaned.length > cap;
+	const truncated = response.truncated || charTruncated;
+	let body = charTruncated ? cleaned.slice(0, cap) : cleaned;
+	if (charTruncated) {
+		body += `\n\n[truncated at ${cap} chars]`;
+	} else if (response.truncated) {
+		body += `\n\n[truncated at ${maxBytes} bytes]`;
+	}
+
+	return {
+		content: [{ type: "text", text: `URL: ${finalUrl.toString()}\n\n${body}` }],
+		details: { url: finalUrl.toString(), chars: body.length, truncated, contentType },
+	};
 }

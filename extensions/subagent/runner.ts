@@ -12,6 +12,7 @@ import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	type ExtensionAPI,
+	getAgentDir,
 	type JsonAgentSessionEvent,
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
@@ -28,11 +29,13 @@ export type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => vo
 export interface DispatchDefaults {
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
+	contextTrusted?: boolean;
 }
 
 export interface RunAgentOptions {
 	timeoutMs?: number;
 	postExitGraceMs?: number;
+	activePids?: Set<number>;
 	invocation?: (args: string[]) => { command: string; args: string[] };
 }
 
@@ -162,18 +165,10 @@ export function applyJsonSessionLine(
 	}
 	if (!event || typeof event !== "object" || event.type !== "message_end") return false;
 	const eventMessage = event.message;
-	if (
-		!eventMessage ||
-		typeof eventMessage !== "object" ||
-		(eventMessage.role !== "user" && eventMessage.role !== "assistant" && eventMessage.role !== "toolResult")
-	) {
+	if (!eventMessage || typeof eventMessage !== "object" || eventMessage.role !== "assistant") {
 		return false;
 	}
-	const message = (
-		eventMessage.role === "assistant" && !Array.isArray(eventMessage.content)
-			? { ...eventMessage, content: [] }
-			: eventMessage
-	) as Message;
+	const message = (!Array.isArray(eventMessage.content) ? { ...eventMessage, content: [] } : eventMessage) as Message;
 	currentResult.messages.push(message);
 	if (message.role === "assistant") {
 		currentResult.usage.turns++;
@@ -230,12 +225,27 @@ export async function runSingleAgent(
 
 	// Pass --no-approve unconditionally so isolated workers never silently load project extensions/MCP/settings.
 	const args: string[] = ["--mode", "json", "-p", "--no-session", "--no-approve", "--exclude-tools", "subagent"];
+	if (!dispatchDefaults.contextTrusted) {
+		// Prevent untrusted repo AGENTS.override.md / AGENTS.md / CLAUDE.md from steering workers,
+		// while preserving the user's own global AGENTS.md when present.
+		args.push("--no-context-files");
+		const globalAgentsFile = path.join(getAgentDir(), "AGENTS.md");
+		try {
+			if (fs.statSync(globalAgentsFile).isFile()) {
+				args.push("--append-system-prompt", globalAgentsFile);
+			}
+		} catch {
+			/* global AGENTS.md absent or unreadable */
+		}
+	}
 	const model = agent.model ?? dispatchDefaults.model;
 	if (model) args.push("--model", model);
 	if (!agent.model && dispatchDefaults.thinkingLevel) args.push("--thinking", dispatchDefaults.thinkingLevel);
 	if (agent.tools && agent.tools.length > 0) {
 		args.push("--tools", agent.tools.join(","));
-		if (!agent.tools.some((t) => t.startsWith("mcp__"))) args.push("--no-mcp");
+	}
+	if (!agent.tools?.some((t) => t.startsWith("mcp__"))) {
+		args.push("--no-mcp");
 	}
 
 	let tmpPromptDir: string | null = null;
@@ -292,6 +302,8 @@ export async function runSingleAgent(
 				return proc.kill(sig);
 			};
 
+			let trackedPid: number | undefined;
+
 			const finish = (result: ProcessOutcome) => {
 				if (settled) return;
 				settled = true;
@@ -300,6 +312,7 @@ export async function runSingleAgent(
 				if (killTimer) clearTimeout(killTimer);
 				if (postExitTimer) clearTimeout(postExitTimer);
 				if (signal) signal.removeEventListener("abort", abortProcess);
+				if (trackedPid !== undefined) options.activePids?.delete(trackedPid);
 				resolve(result);
 			};
 
@@ -328,6 +341,10 @@ export async function runSingleAgent(
 			} catch (error) {
 				finish({ code: null, signal: null, spawnError: error instanceof Error ? error : new Error(String(error)) });
 				return;
+			}
+			if (typeof proc.pid === "number" && proc.pid > 0) {
+				trackedPid = proc.pid;
+				options.activePids?.add(trackedPid);
 			}
 
 			const flushBuffer = () => {

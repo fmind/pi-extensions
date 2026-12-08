@@ -200,13 +200,14 @@ export default function (pi: ExtensionAPI) {
 				return { block: true, reason: error };
 			}
 			for (const targetCwd of cwds) {
-				for (const probeTool of ["write", "ls"] as const) {
-					const hit = await evaluateGuard(probeTool, { path: targetCwd }, ctx.cwd, ctx.signal);
-					if (hit.decision !== "allow") {
-						const reason = hit.reason ?? `Blocked subagent cwd (${targetCwd})`;
-						if (ctx.hasUI) ctx.ui.notify(`Blocked subagent: ${hit.label ?? reason}`, "warning");
-						return { block: true, reason };
-					}
+				// Probe via write-capable bash cwd check so guard.py evaluates check_blocked_path(is_write=True, is_search=True).
+				const hit = await evaluateGuard("bash", { command: "mkdir -p .", cwd: targetCwd }, ctx.cwd, ctx.signal);
+				if (hit.decision !== "allow") {
+					const reason = hit.label
+						? `Blocked subagent cwd: ${hit.label}`
+						: (hit.reason ?? `Blocked subagent cwd (${targetCwd})`);
+					if (ctx.hasUI) ctx.ui.notify(`Blocked subagent: ${hit.label ?? reason}`, "warning");
+					return { block: true, reason };
 				}
 			}
 			return undefined;
