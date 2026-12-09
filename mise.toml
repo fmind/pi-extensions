@@ -27,6 +27,15 @@ lefthook = "2.3.1"
 node = "26.14.0"
 shellcheck = "0.12.0"
 
+[tools."github:github/gh-actions-lock"]
+bin = "gh-actions-lock"
+version = "0.5.1"
+
+[tools."github:github/gh-actions-lock".platforms]
+linux-arm64 = { asset_pattern = "linux-arm64" }
+linux-x64 = { asset_pattern = "linux-amd64" }
+macos-arm64 = { asset_pattern = "darwin-arm64" }
+
 [tools."github:microsoft/typescript-go"]
 bin_path = "package/lib"
 version = "typescript/v7.0.2"
@@ -52,12 +61,18 @@ depends = ["check:actions", "check:format", "check:leaks", "check:tasks", "check
 
 [tasks."check:actions"]
 alias = "ca"
-description = "Lint GitHub Actions workflows and Dependabot config offline (jactionlint + shellcheck)"
-run = "jactionlint --profile pedantic"
+description = "Lint GitHub Actions workflows, lockfile coverage, and Dependabot config offline (jactionlint + shellcheck + gh-actions-lock)"
+run = [
+  "jactionlint --profile pedantic",
+  "gh-actions-lock --verify-local",
+]
 
 [tasks."check:actions:online"]
-description = "Audit GitHub Actions workflows online (needs GH_TOKEN; weekly in security.yml)"
-run = "jactionlint --online=strict --strict-exit"
+description = "Audit GitHub Actions workflows and lockfile provenance online (needs GH_TOKEN; weekly in security.yml)"
+run = [
+  "jactionlint --online=strict --strict-exit",
+  "gh-actions-lock --verify",
+]
 
 [tasks."check:format"]
 description = "Check config and Markdown formatting (dprint)"

@@ -7,15 +7,29 @@ on:
   pull_request:
   workflow_dispatch:
 permissions: {}
+defaults:
+  run:
+    shell: bash
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+env:
+  MISE_LOCKED: "1"
 jobs:
   gate:
-    uses: fmind/.github/.github/workflows/mise-ci.yml@14333076f41b81cbd784d076f68983ed24c1f884 # v1.1.0
+    name: Canonical gate
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
     permissions:
       contents: read
-    with:
-      mise-version: "2026.12.3"
-      install-task: ""
-      gate-task: all
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install mise and locked tools
+        uses: fmind/.github/actions/setup-mise@v2.0.0
+      - name: Run repository gate
+        run: mise run all
+      - name: Verify working tree is clean
+        run: git status --short && [ -z "$(git status --porcelain)" ]
