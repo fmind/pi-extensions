@@ -11,19 +11,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { unrefTimer, validatePathNormalization } from "./shared.ts";
 
-const GUARDED_TOOLS = new Set([
-	"bash",
-	"read",
-	"write",
-	"edit",
-	"grep",
-	"find",
-	"ls",
-	"transcribe_file",
-	"powershell",
-	"subagent",
-]);
+const FILE_TOOLS = new Set(["read", "write", "edit", "grep", "find", "ls", "transcribe_file"]);
+const PATH_KEYS = ["path", "file_path", "filePath", "file", "dir", "directory", "target", "cwd"] as const;
+const GUARDED_TOOLS = new Set([...FILE_TOOLS, "bash", "powershell", "subagent"]);
 const GUARD_TIMEOUT_MS = 5_000;
 const MAX_STDOUT_BYTES = 64 * 1024;
 const MAX_STDERR_BYTES = 4 * 1024;
@@ -43,35 +35,68 @@ function resolvePython(): string {
 	return fs.existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
 }
 
-function unrefTimer(timer: unknown): void {
-	(timer as { unref?: () => void } | undefined)?.unref?.();
+function validateToolPathArgs(toolName: string, input: Record<string, unknown>): string | undefined {
+	const keys = toolName === "bash" ? (["cwd"] as const) : PATH_KEYS;
+	for (const key of keys) {
+		const val = input[key];
+		if (typeof val !== "string") continue;
+		const err = validatePathNormalization(val, `${toolName} ${key}`, {
+			allowLeadingAt: toolName !== "bash",
+			rejectTilde: toolName === "bash",
+		});
+		if (err) return err;
+	}
+	return undefined;
 }
 
-function extractSubagentCwds(input: Record<string, unknown>): { cwds: string[]; error?: string } {
-	const cwds: string[] = [];
+function extractSubagentCwds(input: Record<string, unknown>): {
+	cwds: string[];
+	usesDefaultCwd: boolean;
+	error?: string;
+} {
+	const seen = new Set<string>();
 	const collect = (value: unknown, field: string): string | undefined => {
 		if (value === undefined) return undefined;
 		if (typeof value !== "string") return `Blocked subagent: invalid non-string ${field}`;
-		const trimmed = value.trim();
-		if (trimmed) cwds.push(trimmed);
+		const err = validatePathNormalization(value, `subagent ${field}`, {
+			rejectEmpty: true,
+			rejectTilde: true,
+		});
+		if (err) return err;
+		seen.add(value);
 		return undefined;
 	};
 
 	const rootErr = collect(input.cwd, "cwd");
-	if (rootErr) return { cwds: [], error: rootErr };
+	if (rootErr) return { cwds: [], usesDefaultCwd: false, error: rootErr };
 
+	let hasMultiItems = false;
+	let usesDefaultCwd = false;
 	for (const listKey of ["tasks", "chain"] as const) {
 		const list = input[listKey];
-		if (!Array.isArray(list)) continue;
+		if (list === undefined) continue;
+		if (!Array.isArray(list)) {
+			return { cwds: [], usesDefaultCwd: false, error: `Blocked subagent: invalid non-array ${listKey}` };
+		}
+		if (list.length > 0) hasMultiItems = true;
 		for (let i = 0; i < list.length; i++) {
 			const item = list[i];
-			if (item && typeof item === "object" && "cwd" in item) {
-				const err = collect((item as Record<string, unknown>).cwd, `${listKey}[${i}].cwd`);
-				if (err) return { cwds: [], error: err };
+			if (!item || typeof item !== "object" || Array.isArray(item)) {
+				return { cwds: [], usesDefaultCwd: false, error: `Blocked subagent: invalid ${listKey}[${i}]` };
+			}
+			const itemCwd = (item as Record<string, unknown>).cwd;
+			if (itemCwd === undefined) {
+				usesDefaultCwd = true;
+			} else {
+				const err = collect(itemCwd, `${listKey}[${i}].cwd`);
+				if (err) return { cwds: [], usesDefaultCwd: false, error: err };
 			}
 		}
 	}
-	return { cwds };
+	if (!hasMultiItems && input.cwd === undefined) {
+		usesDefaultCwd = true;
+	}
+	return { cwds: Array.from(seen), usesDefaultCwd };
 }
 
 export function evaluateGuard(
@@ -92,7 +117,10 @@ export function evaluateGuard(
 		let timedOut = false;
 		let aborted = false;
 		let stdout = "";
+		let stdoutBytes = 0;
+		let stdoutOverflow = false;
 		let stderr = "";
+		let stderrBytes = 0;
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
 
 		const finish = (response: GuardResponse) => {
@@ -141,10 +169,26 @@ export function evaluateGuard(
 		proc.stdout.setEncoding("utf8");
 		proc.stderr.setEncoding("utf8");
 		proc.stdout.on("data", (chunk: string) => {
-			if (Buffer.byteLength(stdout, "utf8") < MAX_STDOUT_BYTES) stdout += chunk;
+			if (stdoutOverflow) return;
+			const chunkBytes = Buffer.byteLength(chunk, "utf8");
+			if (stdoutBytes + chunkBytes > MAX_STDOUT_BYTES) {
+				stdoutOverflow = true;
+				return;
+			}
+			stdout += chunk;
+			stdoutBytes += chunkBytes;
 		});
 		proc.stderr.on("data", (chunk: string) => {
-			if (Buffer.byteLength(stderr, "utf8") < MAX_STDERR_BYTES) stderr += chunk;
+			const remaining = MAX_STDERR_BYTES - stderrBytes;
+			if (remaining <= 0) return;
+			const chunkBytes = Buffer.byteLength(chunk, "utf8");
+			if (chunkBytes > remaining) {
+				stderr += Buffer.from(chunk, "utf8").subarray(0, remaining).toString("utf8");
+				stderrBytes = MAX_STDERR_BYTES;
+				return;
+			}
+			stderr += chunk;
+			stderrBytes += chunkBytes;
 		});
 		proc.stdin.on?.("error", () => {});
 		proc.on("error", (error: Error) => {
@@ -157,6 +201,10 @@ export function evaluateGuard(
 			}
 			if (timedOut) {
 				finish({ decision: "deny", reason: `Guard engine timed out after ${timeoutMs}ms (${scriptPath})` });
+				return;
+			}
+			if (stdoutOverflow) {
+				finish({ decision: "deny", reason: `Guard engine output exceeded ${MAX_STDOUT_BYTES} bytes (${scriptPath})` });
 				return;
 			}
 			if (code !== 0 || termSignal || !stdout.trim()) {
@@ -194,23 +242,33 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		if (event.toolName === "subagent") {
-			const { cwds, error } = extractSubagentCwds(input);
+			const { cwds, usesDefaultCwd, error } = extractSubagentCwds(input);
 			if (error) {
 				if (ctx.hasUI) ctx.ui.notify(error, "warning");
 				return { block: true, reason: error };
 			}
-			for (const targetCwd of cwds) {
-				// Probe via write-capable bash cwd check so guard.py evaluates check_blocked_path(is_write=True, is_search=True).
-				const hit = await evaluateGuard("bash", { command: "mkdir -p .", cwd: targetCwd }, ctx.cwd, ctx.signal);
+			// Always probe ctx.cwd whenever any task/step omits cwd (or no explicit cwds exist) so protected ctx.cwd and missing guard.py fail closed.
+			const probes: Array<string | undefined> = [...(usesDefaultCwd || cwds.length === 0 ? [undefined] : []), ...cwds];
+			for (const targetCwd of probes) {
+				const probeInput: Record<string, unknown> = targetCwd
+					? { command: "mkdir -p .", cwd: targetCwd }
+					: { command: "mkdir -p ." };
+				const hit = await evaluateGuard("bash", probeInput, ctx.cwd, ctx.signal);
 				if (hit.decision !== "allow") {
 					const reason = hit.label
 						? `Blocked subagent cwd: ${hit.label}`
-						: (hit.reason ?? `Blocked subagent cwd (${targetCwd})`);
+						: (hit.reason ?? `Blocked subagent cwd (${targetCwd ?? ctx.cwd})`);
 					if (ctx.hasUI) ctx.ui.notify(`Blocked subagent: ${hit.label ?? reason}`, "warning");
 					return { block: true, reason };
 				}
 			}
 			return undefined;
+		}
+
+		const pathErr = validateToolPathArgs(event.toolName, input);
+		if (pathErr) {
+			if (ctx.hasUI) ctx.ui.notify(pathErr, "warning");
+			return { block: true, reason: pathErr };
 		}
 
 		const hit = await evaluateGuard(event.toolName, input, ctx.cwd, ctx.signal);
@@ -222,9 +280,9 @@ export default function (pi: ExtensionAPI) {
 		}
 		const label = hit.label ?? "dangerous command";
 		if (!ctx.hasUI) {
-			return { block: true, reason: `Blocked dangerous bash command (${label}) in non-interactive mode` };
+			return { block: true, reason: `Blocked dangerous ${event.toolName} call (${label}) in non-interactive mode` };
 		}
-		const allowed = await ctx.ui.confirm(`Confirm bash: ${label}`, `Command:\n${hit.preview ?? ""}`, {
+		const allowed = await ctx.ui.confirm(`Confirm ${event.toolName}: ${label}`, `Command:\n${hit.preview ?? ""}`, {
 			signal: ctx.signal,
 		});
 		return allowed ? undefined : { block: true, reason: `Blocked by user (${label})` };

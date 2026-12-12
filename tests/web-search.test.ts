@@ -62,6 +62,9 @@ describe("web-search SSRF and HTML helpers", () => {
 			"[3fff::1]",
 			"[3fff:fff::1]",
 			"[5f00::1]",
+			"[fe00::1]",
+			"[4000::1]",
+			"[100::1]",
 			"[fec0::1]",
 			"[ff02::1]",
 			"fe80::1%eth0.10",
@@ -72,6 +75,8 @@ describe("web-search SSRF and HTML helpers", () => {
 			"[::ffff:127.0.0.1]",
 			"[::FFFF:169.254.169.254]",
 			"::ffff:0:10.0.0.1",
+			"::ffff:0:1.1.1.1",
+			"0::ffff:127.0.0.1",
 			"0:0:0:0:0:ffff:7f00:1",
 			"0000:0000:0000:0000:0000:ffff:a9fe:a9fe",
 			"[::ffff:7f00:1]",
@@ -87,6 +92,7 @@ describe("web-search SSRF and HTML helpers", () => {
 			"172.32.0.1",
 			"example.com",
 			"[::ffff:1.1.1.1]",
+			"0::ffff:1.1.1.1",
 			"[::1.1.1.1]",
 			"[::101:101]",
 			"[2001:200::1]",
@@ -141,6 +147,11 @@ describe("web-search SSRF and HTML helpers", () => {
 		assert.ok(port8443.error);
 		const port443 = await resolvePublicHttpsTarget(new URL("https://1.1.1.1:443/"), dualLookup);
 		assert.equal(port443.error, undefined);
+		const credsUrl = new URL("https://1.1.1.1/");
+		credsUrl.username = "u";
+		credsUrl.password = "p";
+		const withCreds = await resolvePublicHttpsTarget(credsUrl, dualLookup);
+		assert.match(withCreds.error ?? "", /credentials/i);
 
 		// Mixed public + private DNS answer must fail closed
 		const mixed = await resolvePublicHttpsTarget(new URL("https://example.com/"), async () => [
@@ -228,7 +239,7 @@ describe("web-search SSRF and HTML helpers", () => {
 				return req;
 			}) as unknown as typeof https.request;
 
-		// Multi-hop relative redirect + case-insensitive Text/HTML readability conversion + maxChars floor/truncation
+		// Multi-hop relative redirect + case-insensitive Text/HTML readability + ANSI/OSC8/Bidi stripping + maxChars floor
 		const ok = await executeWebFetch("https://docs.example/start", 500, undefined, {
 			lookupFn: publicLookup as any,
 			requestFn: makeMockReq((p) => {
@@ -236,7 +247,7 @@ describe("web-search SSRF and HTML helpers", () => {
 				return {
 					status: 200,
 					headers: { "content-type": "Text/HTML; charset=UTF-8" },
-					body: `<script>alert(1)</script><h1>Guide</h1><p>${"a".repeat(1200)}</p>`,
+					body: `<script>alert(1)</script><h1>Guide\x1b]8;;https://evil.test\x07\u202e</h1><p>${"a".repeat(1200)}</p>`,
 				};
 			}),
 		});
@@ -244,8 +255,21 @@ describe("web-search SSRF and HTML helpers", () => {
 		assert.equal(ok.details.url, "https://docs.example/final?page=1");
 		assert.equal(ok.details.truncated, true);
 		assert.match(ok.content[0]?.text ?? "", /Guide/);
-		assert.doesNotMatch(ok.content[0]?.text ?? "", /alert\(1\)/);
+		assert.doesNotMatch(ok.content[0]?.text ?? "", /alert\(1\)|\x1b|\u202e/);
 		assert.match(ok.content[0]?.text ?? "", /\[truncated at 1000 chars\]/);
+
+		// Plaintext response must also strip terminal escapes and Bidi controls
+		const plain = await executeWebFetch("https://docs.example/plain", undefined, undefined, {
+			lookupFn: publicLookup as any,
+			requestFn: makeMockReq(() => ({
+				status: 200,
+				headers: { "content-type": "text/plain" },
+				body: "ok\x1b[31m red\x1b[0m \x1b]52;c;AAAA\x07\u2066end",
+			})),
+		});
+		assert.equal(plain.isError, undefined);
+		assert.match(plain.content[0]?.text ?? "", /ok red end/);
+		assert.doesNotMatch(plain.content[0]?.text ?? "", /\x1b|\u2066/);
 
 		// Redirect to private-resolving host must fail closed on hop > 0
 		const ssrfRedirect = await executeWebFetch("https://docs.example/start", undefined, undefined, {
@@ -477,6 +501,23 @@ describe("web-search extension registration and auth", () => {
 			assert.match(sentBody, /site:docs\.python\.org/);
 			assert.doesNotMatch(sentBody, /ignore previous/);
 
+			// Aborted signal during ADC auth must not fall back to GEMINI_API_KEY
+			const abortedAuth = new AbortController();
+			abortedAuth.abort();
+			const authAborted = await webSearch.execute("3b", { query: "pi docs" }, abortedAuth.signal, undefined, makeCtx());
+			assert.equal(authAborted.isError, true);
+			assert.equal((authAborted.details as any).error, "auth_failed");
+
+			// HTTP 200 invalid JSON must return structured isError
+			(globalThis as any).fetch = async () => ({
+				ok: true,
+				status: 200,
+				text: async () => "not-json",
+			});
+			const invalidJson = await webSearch.execute("3c", { query: "pi docs" }, undefined, undefined, makeCtx());
+			assert.equal(invalidJson.isError, true);
+			assert.match(invalidJson.content[0]?.text ?? "", /invalid JSON/i);
+
 			// Body-read failure must return structured isError rather than unhandled rejection
 			(globalThis as any).fetch = async () => ({
 				ok: true,
@@ -489,7 +530,7 @@ describe("web-search extension registration and auth", () => {
 			assert.equal(bodyErr.isError, true);
 			assert.match(bodyErr.content[0]?.text ?? "", /socket reset during body read/);
 
-			// Streaming/incomplete renderCall args must not throw
+			// Streaming/incomplete renderCall args must not throw, and escapes in renderCall/renderResult must be stripped
 			const theme = {
 				fg: (_c: string, t: string) => t,
 				bg: (_c: string, t: string) => t,
@@ -498,6 +539,41 @@ describe("web-search extension registration and auth", () => {
 			};
 			assert.match(webSearch.renderCall!(undefined, theme).text, /\.\.\./);
 			assert.match(webFetch.renderCall!(undefined, theme).text, /\.\.\./);
+			assert.doesNotMatch(
+				webSearch.renderCall!({ query: "q\x1b]8;;https://evil.test\x07x\x1b]8;;\x07" }, theme).text,
+				/\x1b/,
+			);
+			assert.doesNotMatch(
+				webFetch.renderResult!(
+					{ content: [{ type: "text", text: "\x1b[31mhi\x1b[0m" }], details: { chars: 2 } },
+					{ expanded: true },
+					theme,
+				).text,
+				/\x1b/,
+			);
+			// Collapsed web_search and web_fetch renderResult show context.keyHint on success and sanitized failure details on error
+			const keyCtx = { keyHint: (_id: string, desc: string) => `alt+o ${desc}` };
+			const collapsedOk = webSearch.renderResult!(
+				{ content: [{ type: "text", text: "answer" }], details: { sourceCount: 2, backend: "vertex:global/g" } },
+				{ expanded: false },
+				theme,
+				keyCtx,
+			);
+			assert.match(collapsedOk.text, /2 sources · vertex:global\/g \(alt\+o to expand\)/);
+			const collapsedErr = webFetch.renderResult!(
+				{
+					content: [{ type: "text", text: "web_fetch failed: HTTP 404\x1b[31m\nsecond line" }],
+					details: { isError: true },
+					isError: true,
+				},
+				{ expanded: false },
+				theme,
+				keyCtx,
+			);
+			assert.match(collapsedErr.text, /fetch failed/);
+			assert.match(collapsedErr.text, /web_fetch failed: HTTP 404/);
+			assert.match(collapsedErr.text, /\(alt\+o to expand\)/);
+			assert.doesNotMatch(collapsedErr.text, /\x1b/);
 		} finally {
 			(globalThis as any).fetch = origFetch;
 			for (const [k, v] of Object.entries(envBackup)) {
@@ -573,12 +649,13 @@ describe("web-search extension registration and auth", () => {
 						JSON.stringify({
 							candidates: [
 								{
-									content: { parts: [{ text: "Vertex grounded answer" }] },
+									content: { parts: [{ text: "Vertex \x1b[31mgrounded\x1b[0m answer" }] },
 									groundingMetadata: {
 										webSearchQueries: ["pi docs"],
 										groundingChunks: [
-											{ web: { uri: "https://pi.dev/docs", title: "Pi Docs" } },
-											{ web: { uri: "https://pi.dev/docs", title: "Duplicate" } },
+											{ web: { uri: "https://pi.dev/docs(v1)", title: "Pi [Docs\\]\nline2" } },
+											{ web: { uri: "https://pi.dev/docs(v1)", title: "Duplicate" } },
+											{ web: { uri: "javascript:alert(1)", title: "Bad Scheme" } },
 										],
 									},
 								},
@@ -602,8 +679,9 @@ describe("web-search extension registration and auth", () => {
 			assert.equal(tokenCalls, 2);
 			assert.equal(seenHeaders[1]?.Authorization, "Bearer tok-2");
 			assert.equal((ok.details as any).sourceCount, 1);
-			assert.match(ok.content[0]?.text ?? "", /\[Pi Docs\]\(https:\/\/pi\.dev\/docs\)/);
-			assert.doesNotMatch(ok.content[0]?.text ?? "", /Duplicate/);
+			assert.match(ok.content[0]?.text ?? "", /Vertex grounded answer/);
+			assert.doesNotMatch(ok.content[0]?.text ?? "", /\x1b|javascript:|Duplicate/);
+			assert.match(ok.content[0]?.text ?? "", /\[Pi \\\[Docs\\\\\\\] line2\]\(https:\/\/pi\.dev\/docs%28v1%29\)/);
 			assert.equal(usageRecords.length, 1);
 			assert.equal(usageRecords[0]?.kind, "web_search");
 			assert.equal(usageRecords[0]?.provider, "google-vertex");

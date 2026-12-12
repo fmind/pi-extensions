@@ -1,17 +1,109 @@
 /**
- * Pure concurrency, timeout, and UTF-8 output-cap helpers for Pi's `subagent` extension.
+ * Pure concurrency, timeout, UTF-8 output-cap, terminal sanitization, and result helpers for Pi's `subagent` extension.
  */
+
+import type { Message } from "@earendil-works/pi-ai";
 
 export const MAX_PARALLEL_TASKS = 8;
 export const MAX_CHAIN_STEPS = 8;
 export const MAX_STDERR_BYTES = 16 * 1024;
 export const MAX_CHAIN_TASK_BYTES = 64 * 1024;
-export const DEFAULT_SUBAGENT_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_SUBAGENT_TIMEOUT_MS = 10 * 60 * 1000;
 const MIN_SUBAGENT_TIMEOUT_MS = 1_000;
 const MAX_SUBAGENT_TIMEOUT_MS = 60 * 60 * 1000;
 const MAX_CONCURRENCY = 4;
 const LOCAL_PROVIDERS = new Set(["llama.cpp", "vllm-mlx", "ollama", "lmstudio"]);
 const PER_TASK_OUTPUT_CAP = 50 * 1024;
+
+export interface UsageStats {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+	contextTokens: number;
+	turns: number;
+}
+
+export type ChildStatus = "pending" | "running" | "completed" | "failed" | "aborted";
+
+export interface SingleResult {
+	agent: string;
+	agentSource: "user" | "project" | "unknown";
+	task: string;
+	status: ChildStatus;
+	exitCode: number | null;
+	messages: Message[];
+	stderr: string;
+	usage: UsageStats;
+	model?: string;
+	stopReason?: string;
+	errorMessage?: string;
+	terminationSignal?: NodeJS.Signals;
+	step?: number;
+}
+
+export interface SubagentDetails {
+	mode: "single" | "parallel" | "chain";
+	results: SingleResult[];
+	isError: boolean;
+}
+
+export function getFinalOutput(messages: Message[]): string {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const msg = messages[i];
+		if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
+		const texts: string[] = [];
+		for (const part of msg.content) {
+			if (part?.type === "text" && typeof part.text === "string" && part.text.trim()) {
+				texts.push(part.text);
+			}
+		}
+		if (texts.length > 0) return texts.join("\n").trim();
+	}
+	return "";
+}
+
+export function isFailedResult(result: SingleResult): boolean {
+	return result.status === "failed" || result.status === "aborted";
+}
+
+export function formatFailureStatus(result: SingleResult): string {
+	if (result.stopReason === "error" || result.stopReason === "aborted") {
+		return result.stopReason;
+	}
+	return result.status;
+}
+
+export function getFailureEvidence(result: SingleResult): string {
+	const evidence: string[] = [];
+	const seen = new Set<string>();
+	const add = (label: string, value: string | undefined) => {
+		const text = value?.trim();
+		if (!text || seen.has(text)) return;
+		seen.add(text);
+		evidence.push(`${label}: ${text}`);
+	};
+	add("Error", result.errorMessage);
+	add("Signal", result.terminationSignal);
+	add("stderr", result.stderr);
+	add("Assistant output", getFinalOutput(result.messages));
+	return evidence.join("\n\n") || "(no output)";
+}
+
+export function getFailureSummary(result: SingleResult): string {
+	return (
+		result.errorMessage?.trim() ||
+		(result.terminationSignal ? `Terminated by signal ${result.terminationSignal}` : "") ||
+		result.stderr.trim() ||
+		getFinalOutput(result.messages) ||
+		"(no output)"
+	);
+}
+
+export function getResultOutput(result: SingleResult): string {
+	return isFailedResult(result) ? getFailureEvidence(result) : getFinalOutput(result.messages) || "(no output)";
+}
 
 export function resolveParallelConcurrency(
 	provider: string | undefined,

@@ -111,6 +111,7 @@ declare module "node:fs" {
 		isSymbolicLink(): boolean;
 	}
 	export interface Stats {
+		readonly size: number;
 		isFile(): boolean;
 		isDirectory(): boolean;
 		isSymbolicLink(): boolean;

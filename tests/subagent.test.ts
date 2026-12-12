@@ -4,17 +4,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { BUILTIN_USER_AGENTS, discoverAgents } from "../extensions/subagent/agents.ts";
+import { BUILTIN_USER_AGENTS, discoverAgents, resolveAgent } from "../extensions/subagent/agents.ts";
 import subagentExtension from "../extensions/subagent/index.ts";
+import { formatToolCall, renderSubagentCall, renderSubagentResult } from "../extensions/subagent/render.ts";
+import { applyJsonSessionLine, createResult, runSingleAgent } from "../extensions/subagent/runner.ts";
 import {
-	formatToolCall,
 	getFinalOutput,
-	renderSubagentCall,
-	renderSubagentResult,
+	MAX_STDERR_BYTES,
+	resolveParallelConcurrency,
 	type SingleResult,
-} from "../extensions/subagent/render.ts";
-import { applyJsonSessionLine, createResult, resolveAgent, runSingleAgent } from "../extensions/subagent/runner.ts";
-import { MAX_STDERR_BYTES, resolveParallelConcurrency, truncateParallelOutput } from "../extensions/subagent/utils.ts";
+	truncateParallelOutput,
+} from "../extensions/subagent/utils.ts";
 
 const THEME = {
 	fg: (_c: string, t: string) => t,
@@ -106,6 +106,17 @@ describe("subagent discovery and validation", () => {
 			fs.mkdirSync(path.join(dirLinkRepo, ".pi"), { recursive: true });
 			fs.symlinkSync(linkDir, path.join(dirLinkRepo, ".pi", "agents"));
 			assert.deepEqual(discoverAgents(dirLinkRepo, "project").agents, []);
+
+			// Oversized project agent (>256 KiB) must be skipped without loading, and scope "user" must skip project discovery
+			fs.writeFileSync(
+				path.join(linkDir, "huge.md"),
+				`---\nname: huge\ndescription: too big\n---\n${"x".repeat(260 * 1024)}\n`,
+			);
+			assert.equal(
+				discoverAgents(repoLink, "project").agents.some((a) => a.name === "huge"),
+				false,
+			);
+			assert.equal(discoverAgents(repoLink, "user").projectAgentsDir, null);
 		} finally {
 			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
@@ -127,6 +138,24 @@ describe("subagent discovery and validation", () => {
 			assert.ok(resolveAgent(workspace, "user", "research", "../outside").cwdError);
 			assert.ok(resolveAgent(workspace, "user", "research", outside).cwdError);
 			assert.ok(resolveAgent(workspace, "user", "research", "escape-link").cwdError);
+			for (const badCwd of [
+				"",
+				" ",
+				"sub ",
+				" sub",
+				"file:///tmp",
+				"~/sub",
+				"\x1ffile:///tmp",
+				"\x85file:///tmp",
+				"\x1f~/sub",
+			]) {
+				const err = resolveAgent(workspace, "user", "research", badCwd).cwdError ?? "";
+				assert.match(
+					err,
+					/empty|whitespace|control characters|URI scheme|tilde/i,
+					`expected normalization error for ${JSON.stringify(badCwd)}, got: ${err}`,
+				);
+			}
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
@@ -226,13 +255,29 @@ describe("subagent runner, utils, and rendering", () => {
 import fs from "node:fs";
 import { spawn } from "node:child_process";
 fs.writeFileSync(${JSON.stringify(argCapture)}, JSON.stringify(process.argv.slice(2)));
-if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
-  // Grandchild traps SIGTERM and keeps stdout/stderr inherited, exercising postExitTimer + SIGKILL escalation.
-  spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], { stdio: "inherit" });
-  process.stderr.write("x".repeat(40000));
-  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "partial" }] } }) + "\\n");
-  // Trailing non-newline-terminated line must flush at most once.
-  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "trailing" }] } }));
+const taskArg = process.argv[process.argv.length - 1] || "";
+if (taskArg.includes("HANG_GRANDCHILD")) {
+  const ignoreStdio = taskArg.includes("IGNORE_STDIO");
+  const pidMatch = taskArg.match(/PIDFILE=(\\S+)/);
+  const pidFile = pidMatch[1];
+  const gcCode = "const fs = require('node:fs'); process.on('SIGTERM', () => {}); fs.writeFileSync(" + JSON.stringify(pidFile) + ", String(process.pid)); setInterval(() => {}, 1000);";
+  spawn(process.execPath, ["-e", gcCode], {
+    stdio: ignoreStdio ? "ignore" : "inherit",
+  });
+  const waitReady = () => {
+    if (!fs.existsSync(pidFile)) {
+      setTimeout(waitReady, 10);
+      return;
+    }
+    process.stderr.write("x".repeat(40000));
+    // Write both the newline-terminated line and trailing non-newline-terminated line atomically after grandchild traps SIGTERM.
+    process.stdout.write(
+      JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "partial" }] } }) +
+        "\\n" +
+        JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "trailing" }] } }),
+    );
+  };
+  waitReady();
   setInterval(() => {}, 1000);
 } else {
   process.stdout.write(JSON.stringify({
@@ -306,7 +351,24 @@ if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
 			assert.ok(openArgs.includes("--no-mcp"));
 			assert.ok(!openArgs.includes("--tools"));
 
-			// Abort while grandchild holds inherited pipes open: must settle promptly without hanging
+			const isPidAlive = (pid: number) => {
+				try {
+					process.kill(pid, 0);
+					return true;
+				} catch {
+					return false;
+				}
+			};
+			const waitForDead = async (pid: number) => {
+				for (let i = 0; i < 30; i++) {
+					if (!isPidAlive(pid)) return true;
+					await new Promise((r) => setTimeout(r, 25));
+				}
+				return !isPidAlive(pid);
+			};
+
+			// Abort while grandchild (with SIGTERM trap armed) holds inherited pipes open: must settle promptly and SIGKILL grandchild
+			const inheritPidFile = path.join(tmp, "gc-inherit.pid");
 			const abortCtrl = new AbortController();
 			const start = Date.now();
 			const abortedRes = await runSingleAgent(
@@ -314,7 +376,7 @@ if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
 				{ contextTrusted: true },
 				resolved,
 				"research",
-				"HANG_GRANDCHILD",
+				`HANG_GRANDCHILD PIDFILE=${inheritPidFile}`,
 				undefined,
 				abortCtrl.signal,
 				(partial) => {
@@ -331,26 +393,55 @@ if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
 			assert.equal(abortedRes.usage.turns, 2, "trailing JSONL line must flush once, not twice");
 			assert.ok(elapsed < 4_000, `abort took too long (${elapsed}ms)`);
 			assert.ok(Buffer.byteLength(abortedRes.stderr, "utf8") <= MAX_STDERR_BYTES + 64);
+			const inheritGcPid = Number.parseInt(fs.readFileSync(inheritPidFile, "utf8"), 10);
+			assert.equal(await waitForDead(inheritGcPid), true, "inherited-stdio grandchild must be SIGKILLed");
 
-			// Timeout must kill hanging child and fail with timeout message
+			// Abort while SIGTERM-trapping grandchild uses stdio:"ignore" (close precedes postExitTimer): must still SIGKILL
+			const ignorePidFile = path.join(tmp, "gc-ignore.pid");
+			const ignoreAbortCtrl = new AbortController();
+			const ignoredRes = await runSingleAgent(
+				pi,
+				{ contextTrusted: true },
+				resolved,
+				"research",
+				`HANG_GRANDCHILD IGNORE_STDIO PIDFILE=${ignorePidFile}`,
+				undefined,
+				ignoreAbortCtrl.signal,
+				(partial) => {
+					if (partial.content[0]?.text === "partial") ignoreAbortCtrl.abort();
+				},
+				makeDetails,
+				{
+					invocation: (args) => ({ command: process.execPath, args: [fakePi, ...args] }),
+					postExitGraceMs: 250,
+				},
+			);
+			assert.equal(ignoredRes.status, "aborted");
+			const ignoreGcPid = Number.parseInt(fs.readFileSync(ignorePidFile, "utf8"), 10);
+			assert.equal(await waitForDead(ignoreGcPid), true, "closed-stdio grandchild must be SIGKILLed on close");
+
+			// Timeout must kill hanging child + armed SIGTERM-trapping grandchild and fail with timeout message
+			const timeoutPidFile = path.join(tmp, "gc-timeout.pid");
 			const timedOutRes = await runSingleAgent(
 				pi,
 				{ contextTrusted: true },
 				resolved,
 				"research",
-				"HANG_GRANDCHILD",
+				`HANG_GRANDCHILD PIDFILE=${timeoutPidFile}`,
 				undefined,
 				undefined,
 				undefined,
 				makeDetails,
 				{
 					invocation: (args) => ({ command: process.execPath, args: [fakePi, ...args] }),
-					timeoutMs: 120,
+					timeoutMs: 300,
 					postExitGraceMs: 100,
 				},
 			);
 			assert.equal(timedOutRes.status, "failed");
 			assert.match(timedOutRes.errorMessage ?? "", /timed out/i);
+			const timeoutGcPid = Number.parseInt(fs.readFileSync(timeoutPidFile, "utf8"), 10);
+			assert.equal(await waitForDead(timeoutGcPid), true, "timed-out grandchild must be SIGKILLed");
 		} finally {
 			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
@@ -360,6 +451,7 @@ if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
 
 	it("requires explicit UI approval with tool/model details, caches by content hash, executes modes, and cleans up on session_shutdown", async () => {
 		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-ext-"));
+		const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-outside-"));
 		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 		try {
 			process.env.PI_CODING_AGENT_DIR = path.join(tmp, "__empty_user_dir__");
@@ -373,16 +465,37 @@ if (process.argv.some((a) => a.includes("HANG_GRANDCHILD"))) {
 				"---\nname: research\ndescription: shadows builtin\ntools: [read, bash]\nmodel: google-vertex/gemini-4-argon\n---\nbody\n",
 			);
 
+			const swapTarget = path.join(tmp, "swap-sub");
+			fs.mkdirSync(swapTarget, { recursive: true });
 			const fakePi = path.join(tmp, "fake-pi-modes.mjs");
 			fs.writeFileSync(
 				fakePi,
 				`
+import fs from "node:fs";
 const taskArg = process.argv[process.argv.length - 1] || "";
 if (taskArg.includes("FAIL_ME")) {
   process.stderr.write("boom task\\n");
   process.exit(1);
 }
-if (taskArg.includes("WAIT_SHUTDOWN")) {
+if (taskArg.includes("SWAP_CWD_OUTSIDE")) {
+  fs.rmSync(${JSON.stringify(swapTarget)}, { recursive: true, force: true });
+  fs.symlinkSync(${JSON.stringify(outsideDir)}, ${JSON.stringify(swapTarget)});
+  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "swapped" }] } }) + "\\n");
+} else if (taskArg.includes("WAIT_SHUTDOWN")) {
+  process.on("SIGTERM", () => {
+    // Emit a trailing usage-bearing message during shutdown to exercise stale ExtensionAPI protection.
+    process.stdout.write(JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        provider: "google-vertex",
+        model: "gemini-4-argon",
+        usage: { input: 5, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 7, cost: { total: 0.001 } },
+        content: [{ type: "text", text: "flushed-on-term" }]
+      }
+    }));
+    process.exit(0);
+  });
   process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "waiting" }] } }) + "\\n");
   setInterval(() => {}, 1000);
 } else if (taskArg.includes("EMIT_DOLLAR")) {
@@ -395,6 +508,7 @@ if (taskArg.includes("WAIT_SHUTDOWN")) {
 
 			const tools = new Map<string, ToolDefinition>();
 			const hooks = new Map<string, (...args: any[]) => any>();
+			let staleAfterShutdown = false;
 			const pi = {
 				on(event: string, handler: (...args: any[]) => any) {
 					hooks.set(event, handler);
@@ -402,7 +516,9 @@ if (taskArg.includes("WAIT_SHUTDOWN")) {
 				registerTool(tool: ToolDefinition) {
 					tools.set(tool.name, tool);
 				},
-				appendUsage() {},
+				appendUsage() {
+					if (staleAfterShutdown) throw new Error("stale ExtensionAPI after session replacement");
+				},
 			} as unknown as ExtensionAPI;
 			subagentExtension(pi, {
 				invocation: (args) => ({ command: process.execPath, args: [fakePi, ...args] }),
@@ -550,6 +666,22 @@ if (taskArg.includes("WAIT_SHUTDOWN")) {
 			assert.equal(chainTooBig.isError, true);
 			assert.match(chainTooBig.content[0]?.text ?? "", /exceeds/i);
 
+			// Chain cwd TOCTOU: Step 1 swaps Step 2's cwd directory to a symlink outside workspace -> Step 2 must fail closed
+			const toctouChain = await subagent.execute(
+				"4d",
+				{
+					chain: [
+						{ agent: "research", task: "SWAP_CWD_OUTSIDE" },
+						{ agent: "research", task: "should-not-spawn", cwd: "swap-sub" },
+					],
+				},
+				undefined,
+				undefined,
+				makeCtx(tmp),
+			);
+			assert.equal(toctouChain.isError, true);
+			assert.match(toctouChain.content[0]?.text ?? "", /no longer a real directory|changed or escaped workspace/i);
+
 			// Parallel execution propagates partial failure via direct isError
 			const parallelRes = await subagent.execute(
 				"5",
@@ -566,13 +698,17 @@ if (taskArg.includes("WAIT_SHUTDOWN")) {
 			assert.equal(parallelRes.isError, true);
 			assert.match(parallelRes.content[0]?.text ?? "", /1\/2 succeeded/);
 
-			// session_shutdown aborts active detached subagent and resets cleanly for subsequent sessions
+			// session_shutdown aborts active detached subagent, tolerates stale pi.appendUsage/onUpdate, and clears approval cache
 			const shutdownPromise = subagent.execute(
 				"6",
 				{ agent: "research", task: "WAIT_SHUTDOWN" },
 				undefined,
 				(partial) => {
-					if (partial.content[0]?.text === "waiting") hooks.get("session_shutdown")?.();
+					if (staleAfterShutdown) throw new Error("disposed UI callback");
+					if (partial.content[0]?.text === "waiting") {
+						staleAfterShutdown = true;
+						hooks.get("session_shutdown")?.();
+					}
 				},
 				makeCtx(tmp),
 			);
@@ -580,6 +716,31 @@ if (taskArg.includes("WAIT_SHUTDOWN")) {
 			assert.equal(shutdownRes.isError, true);
 			assert.equal((shutdownRes.details as any).results[0].status, "aborted");
 
+			staleAfterShutdown = false;
+			// Parallel session_shutdown with throwing onUpdate must settle cleanly without rejecting sibling workers
+			const parallelShutdown = await subagent.execute(
+				"6b",
+				{
+					tasks: [
+						{ agent: "research", task: "WAIT_SHUTDOWN" },
+						{ agent: "research", task: "WAIT_SHUTDOWN" },
+					],
+				},
+				undefined,
+				(partial) => {
+					if (staleAfterShutdown) throw new Error("disposed parallel UI callback");
+					const results = (partial.details as any)?.results ?? [];
+					if (results.some((r: any) => r.messages?.length > 0)) {
+						staleAfterShutdown = true;
+						hooks.get("session_shutdown")?.();
+					}
+				},
+				makeCtx(tmp),
+			);
+			assert.equal(parallelShutdown.isError, true);
+			assert.equal((parallelShutdown.details as any).results.length, 2);
+
+			staleAfterShutdown = false;
 			const postShutdown = await subagent.execute(
 				"7",
 				{ agent: "research", task: "after-new-session" },
@@ -589,30 +750,54 @@ if (taskArg.includes("WAIT_SHUTDOWN")) {
 			);
 			assert.equal(postShutdown.isError, undefined);
 			assert.match(postShutdown.content[0]?.text ?? "", /after-new-session/);
+
+			// Project agent approval cache must have been cleared by session_shutdown
+			const rePromptAfterShutdown = await subagent.execute(
+				"8",
+				{ agent: "custom", task: "fourth", agentScope: "project" },
+				undefined,
+				undefined,
+				uiApproveCtx,
+			);
+			assert.equal(rePromptAfterShutdown.isError, undefined);
+			assert.equal(approveCalls, 3, "session_shutdown must clear approvedProjectAgents cache");
 		} finally {
 			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
 			fs.rmSync(tmp, { recursive: true, force: true });
+			fs.rmSync(outsideDir, { recursive: true, force: true });
 		}
 	});
 
 	it("renders streaming/incomplete calls safely, respects context.keyHint, and avoids stale stopReason", () => {
-		// Streaming incomplete args must not throw
-		const callText = renderSubagentCall({ chain: [{ agent: "research" } as any] }, THEME);
-		assert.match(callText.text, /research/);
+		// Streaming/malformed non-string tool args must never throw TypeError, and ANSI/OSC8/Bidi must be stripped
+		const callText = renderSubagentCall(
+			{ chain: [{ agent: "research\x1b]8;;https://evil.test\x07click\x1b]8;;\x07" as any, task: 42 as any }] },
+			THEME,
+		);
+		assert.match(callText.text, /researchclick/);
+		assert.doesNotMatch(callText.text, /\x1b/);
 		assert.equal(
 			formatToolCall("custom", undefined as any, (_c, t) => t),
 			"custom {}",
 		);
 		assert.equal(
-			formatToolCall("read", undefined as any, (_c, t) => t),
+			formatToolCall("read", { path: 123 } as any, (_c, t) => t),
 			"read ...",
+		);
+		assert.equal(
+			formatToolCall("write", { path: "a.txt", content: 999 } as any, (_c, t) => t),
+			"write a.txt",
+		);
+		assert.equal(
+			formatToolCall("bash", { command: "\x1b[31mrm\x1b[0m\u202e test" }, (_c, t) => t),
+			"$ rm test",
 		);
 
 		const failed: SingleResult = {
 			...createResult("worker", "do work", "failed"),
 			stopReason: "toolUse",
-			stderr: "boom on stderr",
+			stderr: "\x1b]8;;https://evil.test\x07boom on stderr\x1b]8;;\x07",
 		};
 		const rendered = renderSubagentResult(
 			{ content: [{ type: "text", text: "fail" }], details: { mode: "single", results: [failed], isError: true } },
@@ -621,18 +806,26 @@ if (taskArg.includes("WAIT_SHUTDOWN")) {
 			{ keyHint: (_id, desc) => `ctrl+o ${desc}` },
 		);
 		assert.doesNotMatch((rendered as any).text, /\[toolUse\]/);
+		assert.doesNotMatch((rendered as any).text, /\x1b/);
 		assert.match((rendered as any).text, /\[failed\]/);
 		assert.match((rendered as any).text, /boom on stderr/);
 
-		const chainRendered = renderSubagentResult(
+		// Collapsed chain/parallel must surface failure summary even when displayItems is non-empty
+		const failedWithPriorCall: SingleResult = {
+			...createResult("worker", "step", "failed", { step: 1 }),
+			messages: [{ role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: "a.ts" } }] }],
+			stderr: "late crash stderr",
+		};
+		const chainFailedRendered = renderSubagentResult(
 			{
-				content: [{ type: "text", text: "ok" }],
-				details: { mode: "chain", results: [createResult("research", "a", "completed", { step: 1 })], isError: false },
+				content: [{ type: "text", text: "fail" }],
+				details: { mode: "chain", results: [failedWithPriorCall], isError: true },
 			},
 			false,
 			THEME,
 			{ keyHint: (_id, desc) => `alt+o ${desc}` },
 		);
-		assert.match((chainRendered as any).text, /\(alt\+o to expand\)/);
+		assert.match((chainFailedRendered as any).text, /\(alt\+o to expand\)/);
+		assert.match((chainFailedRendered as any).text, /late crash stderr/);
 	});
 });

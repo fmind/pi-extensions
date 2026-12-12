@@ -14,45 +14,41 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
+import { sanitizeTerminalText } from "../shared.ts";
+import {
+	type AgentConfig,
+	type AgentDiscoveryResult,
+	type AgentScope,
+	discoverAgents,
+	type ResolvedAgent,
+	resolveAgent,
+} from "./agents.ts";
+import { renderSubagentCall, renderSubagentResult } from "./render.ts";
+import {
+	createResult,
+	type DispatchDefaults,
+	type OnUpdateCallback,
+	type RunAgentOptions,
+	runSingleAgent,
+	truncateModelOutput,
+} from "./runner.ts";
 import {
 	formatFailureStatus,
 	getFinalOutput,
 	getResultOutput,
 	isFailedResult,
-	renderSubagentCall,
-	renderSubagentResult,
-	type SingleResult,
-	type SubagentDetails,
-} from "./render.ts";
-import {
-	createResult,
-	type DispatchDefaults,
-	type OnUpdateCallback,
-	type ResolvedAgent,
-	type RunAgentOptions,
-	resolveAgent,
-	runSingleAgent,
-	truncateModelOutput,
-} from "./runner.ts";
-import {
 	MAX_CHAIN_STEPS,
 	MAX_CHAIN_TASK_BYTES,
 	MAX_PARALLEL_TASKS,
 	mapWithConcurrencyLimit,
 	resolveParallelConcurrency,
+	type SingleResult,
+	type SubagentDetails,
 	truncateParallelOutput,
 } from "./utils.ts";
 
 const PARALLEL_TOTAL_BUDGET_BYTES = 48 * 1024;
-const MIN_PARALLEL_TASK_BYTES = 4 * 1024;
 const VALID_SCOPES = new Set<AgentScope>(["user", "project", "both"]);
-const CONTROL_OR_ANSI_RE =
-	/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))|[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-
-function sanitizePromptLine(text: string): string {
-	return text.replace(CONTROL_OR_ANSI_RE, " ").replace(/\s+/g, " ").trim();
-}
 
 interface PendingProjectAgent {
 	agent: AgentConfig;
@@ -91,21 +87,13 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 	// Session cache of interactively approved project-local agents keyed by realPath -> content SHA-256.
 	// Never rely on ctx.isProjectTrusted(), because Pi does not include .pi/agents/ in its trust triggers.
 	const approvedProjectAgents = new Map<string, string>();
-	const activePids = new Set<number>();
 	let sessionAbort = new AbortController();
 
 	pi.on("session_shutdown", () => {
 		const prev = sessionAbort;
 		sessionAbort = new AbortController();
+		approvedProjectAgents.clear();
 		prev.abort();
-		for (const pid of activePids) {
-			try {
-				if (process.platform !== "win32") process.kill(-pid, "SIGTERM");
-				else process.kill(pid, "SIGTERM");
-			} catch {
-				/* process group already gone */
-			}
-		}
 	});
 
 	async function confirmProjectScopedAgents(
@@ -136,7 +124,7 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 				const toolsLabel = agent.tools?.length ? agent.tools.join(", ") : "default";
 				const mcpLabel = agent.tools?.some((t) => t.startsWith("mcp__")) ? "enabled" : "disabled";
 				const modelLabel = agent.model ?? "inherit";
-				return `- ${sanitizePromptLine(agent.name)}${shadowNote}: ${sanitizePromptLine(realPath)} (tools: ${sanitizePromptLine(toolsLabel)}; model: ${sanitizePromptLine(modelLabel)}; mcp: ${mcpLabel})`;
+				return `- ${sanitizeTerminalText(agent.name, true)}${shadowNote}: ${sanitizeTerminalText(realPath, true)} (tools: ${sanitizeTerminalText(toolsLabel, true)}; model: ${sanitizeTerminalText(modelLabel, true)}; mcp: ${mcpLabel})`;
 			})
 			.join("\n");
 		const approved = await ctx.ui.confirm(
@@ -144,10 +132,9 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 			`Sources:\n${sources}\n\nProject agents are repo-controlled. Only continue for trusted repositories.`,
 			{ signal },
 		);
-		if (approved) {
-			for (const entry of pending) approvedProjectAgents.set(entry.realPath, entry.digest);
-		}
-		return approved;
+		if (!approved || signal?.aborted) return false;
+		for (const entry of pending) approvedProjectAgents.set(entry.realPath, entry.digest);
+		return true;
 	}
 
 	pi.registerTool({
@@ -185,7 +172,7 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 			const agentScope = rawScope as AgentScope;
 			const currentSessionAbort = sessionAbort;
 			const runSignal = signal ? AbortSignal.any([signal, currentSessionAbort.signal]) : currentSessionAbort.signal;
-			const runOptions: RunAgentOptions = { ...defaultRunOptions, activePids };
+			const runOptions: RunAgentOptions = defaultRunOptions;
 			const dispatchDefaults: DispatchDefaults = {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				thinkingLevel: ctx.thinkingLevel,
@@ -229,9 +216,16 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 				};
 			}
 
-			const resolvedChain = chainSteps.map((step) => resolveAgent(ctx.cwd, agentScope, step.agent, step.cwd));
-			const resolvedTasks = parallelTasks.map((t) => resolveAgent(ctx.cwd, agentScope, t.agent, t.cwd));
-			const resolvedSingle = params.agent ? resolveAgent(ctx.cwd, agentScope, params.agent, params.cwd) : undefined;
+			const discoveryCache = new Map<string, AgentDiscoveryResult>();
+			const resolvedChain = hasChain
+				? chainSteps.map((step) => resolveAgent(ctx.cwd, agentScope, step.agent, step.cwd, discoveryCache))
+				: [];
+			const resolvedTasks = hasTasks
+				? parallelTasks.map((t) => resolveAgent(ctx.cwd, agentScope, t.agent, t.cwd, discoveryCache))
+				: [];
+			const resolvedSingle = hasSingle
+				? resolveAgent(ctx.cwd, agentScope, params.agent!, params.cwd, discoveryCache)
+				: undefined;
 
 			const selected = hasChain ? resolvedChain : hasTasks ? resolvedTasks : resolvedSingle ? [resolvedSingle] : [];
 			if (selected.some((r) => r.agent?.source === "project")) {
@@ -309,15 +303,19 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 					const running = allResults.filter((r) => r.status === "running").length;
 					const pending = allResults.filter((r) => r.status === "pending").length;
 					const done = allResults.length - running - pending;
-					onUpdate({
-						content: [
-							{
-								type: "text",
-								text: `Parallel: ${done}/${allResults.length} done, ${running} running, ${pending} pending...`,
-							},
-						],
-						details: makeDetails("parallel")([...allResults]),
-					});
+					try {
+						onUpdate({
+							content: [
+								{
+									type: "text",
+									text: `Parallel: ${done}/${allResults.length} done, ${running} running, ${pending} pending...`,
+								},
+							],
+							details: makeDetails("parallel")([...allResults]),
+						});
+					} catch {
+						/* ignore disposed UI callback during shutdown */
+					}
 				};
 				const concurrency = resolveParallelConcurrency(ctx.model?.provider);
 				const results = await mapWithConcurrencyLimit(parallelTasks, concurrency, async (t, index) => {
@@ -343,10 +341,7 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 					return result;
 				});
 				const successCount = results.filter((r) => !isFailedResult(r)).length;
-				const perTaskBudget = Math.max(
-					MIN_PARALLEL_TASK_BYTES,
-					Math.floor(PARALLEL_TOTAL_BUDGET_BYTES / results.length),
-				);
+				const perTaskBudget = Math.floor(PARALLEL_TOTAL_BUDGET_BYTES / results.length);
 				const summaries = results.map((r) => {
 					const status = isFailedResult(r) ? formatFailureStatus(r) : r.status;
 					return `### [${r.agent}] ${status}\n\n${truncateParallelOutput(getResultOutput(r), perTaskBudget)}`;

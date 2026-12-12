@@ -5,11 +5,13 @@
 import { lookup } from "node:dns/promises";
 import * as https from "node:https";
 import { isIP } from "node:net";
+import { sanitizeTerminalText } from "../shared.ts";
 
 export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
-export const MAX_FETCH_BYTES = 512 * 1024;
-export const MAX_FETCH_CHARS = 24_000;
-export const MAX_REDIRECTS = 5;
+const MAX_FETCH_BYTES = 512 * 1024;
+const MAX_FETCH_CHARS = 24_000;
+const MAX_REDIRECTS = 5;
+const HEX_HEXTET_RE = /^[0-9a-f]{1,4}$/;
 
 function isPrivateIPv4(ipv4: string): boolean {
 	const parts = ipv4.split(".").map(Number);
@@ -34,30 +36,6 @@ function isPrivateIPv4(ipv4: string): boolean {
 	);
 }
 
-function unwrapMappedIPv4(host: string): string | null {
-	const mappedDotted = host.match(/^(?:::|(?:0{1,4}:){5})ffff:(?:0{1,4}:)?(\d+\.\d+\.\d+\.\d+)$/);
-	if (mappedDotted?.[1]) {
-		return mappedDotted[1];
-	}
-	const mappedHex = host.match(/^(?:::|(?:0{1,4}:){5})ffff:(?:0{1,4}:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-	if (mappedHex) {
-		const hi = Number.parseInt(mappedHex[1], 16);
-		const lo = Number.parseInt(mappedHex[2], 16);
-		return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-	}
-	const compatDotted = host.match(/^(?:::|(?:0{1,4}:){6})(\d+\.\d+\.\d+\.\d+)$/);
-	if (compatDotted?.[1]) {
-		return compatDotted[1];
-	}
-	const compatHex = host.match(/^(?:::|(?:0{1,4}:){6})([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-	if (compatHex) {
-		const hi = Number.parseInt(compatHex[1], 16);
-		const lo = Number.parseInt(compatHex[2], 16);
-		return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-	}
-	return null;
-}
-
 function parseIPv6Hextets(host: string): number[] | null {
 	let normalized = host;
 	const lastColon = normalized.lastIndexOf(":");
@@ -79,8 +57,11 @@ function parseIPv6Hextets(host: string): number[] | null {
 	if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
 	const groups = [...left, ...Array<string>(missing).fill("0"), ...right];
 	if (groups.length !== 8) return null;
-	const hextets = groups.map((g) => Number.parseInt(g, 16));
-	if (hextets.some((n) => !Number.isInteger(n) || n < 0 || n > 0xffff)) return null;
+	const hextets: number[] = [];
+	for (const g of groups) {
+		if (!HEX_HEXTET_RE.test(g)) return null;
+		hextets.push(Number.parseInt(g, 16));
+	}
 	return hextets;
 }
 
@@ -104,24 +85,29 @@ export function isPrivateHost(hostname: string): boolean {
 		return isPrivateIPv4(host);
 	}
 	if (family === 6) {
-		const mapped = unwrapMappedIPv4(host);
-		if (mapped !== null) {
-			return isPrivateIPv4(mapped);
-		}
 		const hextets = parseIPv6Hextets(host);
 		if (!hextets) return true;
-		const [h0, h1] = hextets as [number, number];
+		const [h0, h1, h2, h3, h4, h5, h6, h7] = hextets as [
+			number,
+			number,
+			number,
+			number,
+			number,
+			number,
+			number,
+			number,
+		];
+		// Unwrap canonical IPv4-mapped (::ffff:0:0/96) and deprecated IPv4-compatible (::/96) addresses.
+		if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && (h5 === 0xffff || h5 === 0)) {
+			const ipv4 = `${(h6 >> 8) & 0xff}.${h6 & 0xff}.${(h7 >> 8) & 0xff}.${h7 & 0xff}`;
+			return isPrivateIPv4(ipv4);
+		}
+		// Fail closed outside IANA Global Unicast (2000::/3), then block reserved special-purpose ranges inside it.
+		if ((h0 & 0xe000) !== 0x2000) return true;
 		return (
-			h0 === 0 ||
-			(h0 === 0x0064 && h1 === 0xff9b) ||
-			h0 === 0x0100 ||
 			(h0 === 0x2001 && ((h1 & 0xfe00) === 0 || h1 === 0x0db8)) ||
 			h0 === 0x2002 ||
-			(h0 === 0x3fff && (h1 & 0xf000) === 0) ||
-			h0 === 0x5f00 ||
-			(h0 & 0xfe00) === 0xfc00 ||
-			(h0 & 0xff80) === 0xfe80 ||
-			(h0 & 0xff00) === 0xff00
+			(h0 === 0x3fff && (h1 & 0xf000) === 0)
 		);
 	}
 	if (!host.includes(".")) {
@@ -401,6 +387,14 @@ export interface WebFetchResult {
 	isError?: boolean;
 }
 
+function fetchError(text: string, details: Record<string, unknown>): WebFetchResult {
+	return {
+		content: [{ type: "text", text }],
+		details: { ...details, isError: true },
+		isError: true,
+	};
+}
+
 export async function executeWebFetch(
 	rawUrl: string,
 	maxChars?: number,
@@ -411,11 +405,7 @@ export async function executeWebFetch(
 	try {
 		currentUrl = new URL(rawUrl);
 	} catch {
-		return {
-			content: [{ type: "text", text: `Invalid URL: ${rawUrl}` }],
-			details: { error: "invalid_url", isError: true },
-			isError: true,
-		};
+		return fetchError(`Invalid URL: ${sanitizeTerminalText(rawUrl, true)}`, { error: "invalid_url" });
 	}
 
 	const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
@@ -428,62 +418,43 @@ export async function executeWebFetch(
 		const validated = await resolvePublicHttpsTarget(currentUrl, options.lookupFn, combinedSignal);
 		if (validated.error || !validated.targets || validated.targets.length === 0) {
 			const reason = validated.error ?? "web_fetch only allows public https:// URLs.";
-			return {
-				content: [{ type: "text", text: hop > 0 ? `Blocked redirect: ${reason}` : reason }],
-				details: { error: hop > 0 ? "blocked_redirect" : "blocked_url", isError: true },
-				isError: true,
-			};
+			return fetchError(hop > 0 ? `Blocked redirect: ${reason}` : reason, {
+				error: hop > 0 ? "blocked_redirect" : "blocked_url",
+			});
 		}
 		try {
 			response = await fetchPinnedHttps(currentUrl, validated.targets, combinedSignal, maxBytes, options.requestFn);
 		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error);
-			return {
-				content: [{ type: "text", text: `web_fetch failed: ${msg}` }],
-				details: { error: "fetch_failed", isError: true },
-				isError: true,
-			};
+			return fetchError(`web_fetch failed: ${sanitizeTerminalText(msg, true)}`, { error: "fetch_failed" });
 		}
 		if (response.status >= 300 && response.status < 400 && response.location) {
 			if (hop === maxRedirects) {
-				return {
-					content: [{ type: "text", text: `web_fetch exceeded ${maxRedirects} redirects.` }],
-					details: { error: "too_many_redirects", isError: true },
-					isError: true,
-				};
+				return fetchError(`web_fetch exceeded ${maxRedirects} redirects.`, { error: "too_many_redirects" });
 			}
 			try {
 				currentUrl = new URL(response.location, currentUrl);
 			} catch {
-				return {
-					content: [{ type: "text", text: "web_fetch received an invalid redirect URL." }],
-					details: { error: "blocked_redirect", isError: true },
-					isError: true,
-				};
+				return fetchError("web_fetch received an invalid redirect URL.", { error: "blocked_redirect" });
 			}
 			continue;
 		}
 		break;
 	}
 	if (!response) {
-		return {
-			content: [{ type: "text", text: "web_fetch failed: no response received." }],
-			details: { error: "no_response", isError: true },
-			isError: true,
-		};
+		return fetchError("web_fetch failed: no response received.", { error: "no_response" });
 	}
 	const finalUrl = currentUrl;
 	if (response.status < 200 || response.status >= 300) {
-		return {
-			content: [{ type: "text", text: `web_fetch failed: HTTP ${response.status} for ${finalUrl.toString()}` }],
-			details: { status: response.status, isError: true },
-			isError: true,
-		};
+		return fetchError(`web_fetch failed: HTTP ${response.status} for ${finalUrl.toString()}`, {
+			status: response.status,
+		});
 	}
 
 	const raw = response.body;
 	const contentType = response.contentType;
-	const cleaned = contentType.toLowerCase().includes("html") ? htmlToReadableText(raw) : raw.trim();
+	const readable = contentType.toLowerCase().includes("html") ? htmlToReadableText(raw) : raw.trim();
+	const cleaned = sanitizeTerminalText(readable);
 	const requestedMax = Number.isFinite(maxChars) ? (maxChars as number) : 16_000;
 	const cap = Math.max(1000, Math.min(MAX_FETCH_CHARS, Math.round(requestedMax)));
 	const charTruncated = cleaned.length > cap;

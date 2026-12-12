@@ -7,19 +7,12 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { sanitizeTerminalText } from "./shared.ts";
 
-const ANSI_OSC_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
-const CTRL_RE = /[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 const MAX_NOTIFY_LEN = 120;
 
 export function sanitizeNotifyText(value: string): string {
-	return value
-		.replace(ANSI_OSC_RE, "")
-		.replace(CTRL_RE, " ")
-		.replace(/[;:]/g, " ")
-		.replace(/\s+/g, " ")
-		.trim()
-		.slice(0, MAX_NOTIFY_LEN);
+	return sanitizeTerminalText(value, true).replace(/[;:]/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_NOTIFY_LEN);
 }
 
 function sendNotification(title: string, body: string): void {

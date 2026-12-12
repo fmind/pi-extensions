@@ -27,6 +27,14 @@ lefthook = "2.3.1"
 node = "26.14.0"
 shellcheck = "0.12.0"
 
+[tools."github:earendil-works/pi"]
+version = "1.8.0"
+
+[tools."github:earendil-works/pi".platforms]
+linux-arm64 = { asset_pattern = "pi-linux-arm64.tar.gz" }
+linux-x64 = { asset_pattern = "pi-linux-x64.tar.gz" }
+macos-arm64 = { asset_pattern = "pi-darwin-arm64.tar.gz" }
+
 [tools."github:github/gh-actions-lock"]
 bin = "gh-actions-lock"
 version = "0.5.1"

@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Message } from "@earendil-works/pi-ai";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -16,9 +16,17 @@ import {
 	type JsonAgentSessionEvent,
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
-import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
-import { type ChildStatus, getFinalOutput, type SingleResult, type SubagentDetails } from "./render.ts";
-import { MAX_STDERR_BYTES, resolveSubagentTimeoutMs, truncateUtf8Bytes } from "./utils.ts";
+import { unrefTimer } from "../shared.ts";
+import { type ResolvedAgent, revalidateWorkspaceCwd } from "./agents.ts";
+import {
+	type ChildStatus,
+	getFinalOutput,
+	MAX_STDERR_BYTES,
+	resolveSubagentTimeoutMs,
+	type SingleResult,
+	type SubagentDetails,
+	truncateUtf8Bytes,
+} from "./utils.ts";
 
 const TRUNCATION_NOTICE_RESERVE = 256;
 const POST_EXIT_CLOSE_GRACE_MS = 250;
@@ -35,7 +43,6 @@ export interface DispatchDefaults {
 export interface RunAgentOptions {
 	timeoutMs?: number;
 	postExitGraceMs?: number;
-	activePids?: Set<number>;
 	invocation?: (args: string[]) => { command: string; args: string[] };
 }
 
@@ -43,22 +50,6 @@ interface ProcessOutcome {
 	code: number | null;
 	signal: NodeJS.Signals | null;
 	spawnError?: Error;
-}
-
-export interface ResolvedAgent {
-	agent?: AgentConfig;
-	available: AgentConfig[];
-	cwd: string;
-	cwdError?: string;
-}
-
-function unrefTimer(timer: unknown): void {
-	(timer as { unref?: () => void } | undefined)?.unref?.();
-}
-
-function isInsideOrEqual(parentDir: string, candidate: string): boolean {
-	const rel = path.relative(parentDir, candidate);
-	return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
 export function truncateModelOutput(output: string): string {
@@ -74,13 +65,22 @@ export function truncateModelOutput(output: string): string {
 
 async function writePromptToTempFile(agentName: string, prompt: string): Promise<{ dir: string; filePath: string }> {
 	const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
-	const safeName = agentName.replace(/[^\w.-]+/g, "_");
-	const filePath = path.join(tmpDir, `prompt-${safeName}.md`);
-	await fs.promises.writeFile(filePath, prompt, { encoding: "utf-8", mode: 0o600 });
-	return { dir: tmpDir, filePath };
+	try {
+		const safeName = agentName.replace(/[^\w.-]+/g, "_");
+		const filePath = path.join(tmpDir, `prompt-${safeName}.md`);
+		await fs.promises.writeFile(filePath, prompt, { encoding: "utf-8", mode: 0o600 });
+		return { dir: tmpDir, filePath };
+	} catch (error) {
+		try {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		} catch {
+			/* ignore cleanup failure */
+		}
+		throw error;
+	}
 }
 
-export function getPiInvocation(args: string[]): { command: string; args: string[] } {
+function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	const currentScript = process.argv[1];
 	// Bun-compiled binaries report their embedded entry as argv[1]: "/$bunfs/root/..." on
 	// POSIX and "B:/~BUN/root/..." on Windows. fs.existsSync() resolves these inside Bun.
@@ -92,41 +92,6 @@ export function getPiInvocation(args: string[]): { command: string; args: string
 	}
 	const execName = path.basename(process.execPath).toLowerCase();
 	return /^(node|bun)(\.exe)?$/.test(execName) ? { command: "pi", args } : { command: process.execPath, args };
-}
-
-export function resolveAgent(defaultCwd: string, scope: AgentScope, name: string, cwd?: string): ResolvedAgent {
-	let realBase: string;
-	try {
-		realBase = fs.realpathSync(defaultCwd);
-	} catch {
-		return { available: [], cwd: path.resolve(defaultCwd), cwdError: `Invalid workspace directory: ${defaultCwd}` };
-	}
-
-	const candidate = path.resolve(realBase, cwd ?? ".");
-	let realTarget: string;
-	try {
-		if (!fs.statSync(candidate).isDirectory()) {
-			return { available: [], cwd: realBase, cwdError: `Subagent cwd is not a directory: ${cwd}` };
-		}
-		realTarget = fs.realpathSync(candidate);
-	} catch {
-		return { available: [], cwd: realBase, cwdError: `Subagent cwd does not exist: ${cwd ?? defaultCwd}` };
-	}
-
-	if (!isInsideOrEqual(realBase, realTarget)) {
-		return {
-			available: [],
-			cwd: realBase,
-			cwdError: `Subagent cwd must stay inside the current workspace (${realBase}): ${cwd}`,
-		};
-	}
-
-	const discovery = discoverAgents(realTarget, scope);
-	return {
-		agent: discovery.agents.find((c) => c.name === name),
-		available: discovery.agents,
-		cwd: realTarget,
-	};
 }
 
 export function createResult(
@@ -168,22 +133,24 @@ export function applyJsonSessionLine(
 	if (!eventMessage || typeof eventMessage !== "object" || eventMessage.role !== "assistant") {
 		return false;
 	}
-	const message = (!Array.isArray(eventMessage.content) ? { ...eventMessage, content: [] } : eventMessage) as Message;
+	const message = (
+		!Array.isArray(eventMessage.content) ? { ...eventMessage, content: [] } : eventMessage
+	) as AssistantMessage;
 	currentResult.messages.push(message);
-	if (message.role === "assistant") {
-		currentResult.usage.turns++;
-		if (message.usage) {
-			currentResult.usage.input += message.usage.input ?? 0;
-			currentResult.usage.output += message.usage.output ?? 0;
-			currentResult.usage.cacheRead += message.usage.cacheRead ?? 0;
-			currentResult.usage.cacheWrite += message.usage.cacheWrite ?? 0;
-			currentResult.usage.cost += message.usage.cost?.total ?? 0;
-			currentResult.usage.contextTokens = message.usage.totalTokens ?? 0;
-		}
-		if (!currentResult.model) currentResult.model = message.model;
-		currentResult.stopReason = message.stopReason;
-		currentResult.errorMessage = message.errorMessage;
-		if (message.provider && message.model && message.usage) {
+	currentResult.usage.turns++;
+	if (message.usage) {
+		currentResult.usage.input += message.usage.input ?? 0;
+		currentResult.usage.output += message.usage.output ?? 0;
+		currentResult.usage.cacheRead += message.usage.cacheRead ?? 0;
+		currentResult.usage.cacheWrite += message.usage.cacheWrite ?? 0;
+		currentResult.usage.cost += message.usage.cost?.total ?? 0;
+		currentResult.usage.contextTokens = message.usage.totalTokens ?? 0;
+	}
+	if (!currentResult.model) currentResult.model = message.model;
+	currentResult.stopReason = message.stopReason;
+	currentResult.errorMessage = message.errorMessage;
+	if (message.provider && message.model && message.usage) {
+		try {
 			pi.appendUsage({
 				kind: "subagent",
 				provider: message.provider,
@@ -191,6 +158,8 @@ export function applyJsonSessionLine(
 				usage: message.usage,
 				note: agentName,
 			});
+		} catch {
+			/* ignore stale ExtensionAPI after session replacement/shutdown */
 		}
 	}
 	return true;
@@ -251,10 +220,14 @@ export async function runSingleAgent(
 	let tmpPromptDir: string | null = null;
 	const currentResult = createResult(agentName, task, "running", { agentSource: agent.source, model, step });
 	const emitUpdate = () => {
-		onUpdate?.({
-			content: [{ type: "text", text: getFinalOutput(currentResult.messages) || "(running...)" }],
-			details: makeDetails([currentResult]),
-		});
+		try {
+			onUpdate?.({
+				content: [{ type: "text", text: getFinalOutput(currentResult.messages) || "(running...)" }],
+				details: makeDetails([currentResult]),
+			});
+		} catch {
+			/* ignore disposed UI callback during shutdown */
+		}
 	};
 
 	const timeoutMs = options.timeoutMs ?? resolveSubagentTimeoutMs();
@@ -271,6 +244,12 @@ export async function runSingleAgent(
 			currentResult.errorMessage = "Subagent was aborted before starting";
 			return currentResult;
 		}
+		const recheckError = revalidateWorkspaceCwd(resolvedAgent);
+		if (recheckError) {
+			currentResult.status = "failed";
+			currentResult.errorMessage = recheckError;
+			return currentResult;
+		}
 
 		args.push("--", `Task: ${task}`);
 		emitUpdate();
@@ -283,7 +262,6 @@ export async function runSingleAgent(
 			const invocation = (options.invocation ?? getPiInvocation)(args);
 			const useProcessGroup = process.platform !== "win32";
 			let settled = false;
-			let exited = false;
 			let closed = false;
 			let killTimer: ReturnType<typeof setTimeout> | undefined;
 			let postExitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -302,7 +280,15 @@ export async function runSingleAgent(
 				return proc.kill(sig);
 			};
 
-			let trackedPid: number | undefined;
+			const killProcessGroupIfTerminated = () => {
+				if ((wasAborted || wasTimedOut) && useProcessGroup && typeof proc.pid === "number" && proc.pid > 0) {
+					try {
+						process.kill(-proc.pid, "SIGKILL");
+					} catch {
+						/* process group already gone */
+					}
+				}
+			};
 
 			const finish = (result: ProcessOutcome) => {
 				if (settled) return;
@@ -312,19 +298,20 @@ export async function runSingleAgent(
 				if (killTimer) clearTimeout(killTimer);
 				if (postExitTimer) clearTimeout(postExitTimer);
 				if (signal) signal.removeEventListener("abort", abortProcess);
-				if (trackedPid !== undefined) options.activePids?.delete(trackedPid);
 				resolve(result);
 			};
 
 			const terminateProcess = (reason: "abort" | "timeout") => {
-				if (closed || exited || proc.exitCode !== null || proc.signalCode !== null) return;
+				if (closed) return;
 				if (!killTree("SIGTERM")) return;
 				if (reason === "abort") wasAborted = true;
 				else wasTimedOut = true;
-				killTimer = setTimeout(() => {
-					if (!closed && !exited) killTree("SIGKILL");
-				}, 5_000);
-				unrefTimer(killTimer);
+				if (!killTimer) {
+					killTimer = setTimeout(() => {
+						if (!closed) killTree("SIGKILL");
+					}, 5_000);
+					unrefTimer(killTimer);
+				}
 			};
 
 			const abortProcess = () => terminateProcess("abort");
@@ -341,10 +328,6 @@ export async function runSingleAgent(
 			} catch (error) {
 				finish({ code: null, signal: null, spawnError: error instanceof Error ? error : new Error(String(error)) });
 				return;
-			}
-			if (typeof proc.pid === "number" && proc.pid > 0) {
-				trackedPid = proc.pid;
-				options.activePids?.add(trackedPid);
 			}
 
 			const flushBuffer = () => {
@@ -383,7 +366,6 @@ export async function runSingleAgent(
 				stderrBytes += chunkBytes;
 			});
 			proc.on("exit", (code: number | null, terminationSignal: NodeJS.Signals | null) => {
-				exited = true;
 				// If a grandchild inherited stdio pipes, settle promptly after child exit instead of hanging forever.
 				postExitTimer = setTimeout(() => {
 					if (settled) return;
@@ -391,13 +373,7 @@ export async function runSingleAgent(
 					finish({ code, signal: terminationSignal });
 					proc.stdout?.destroy?.();
 					proc.stderr?.destroy?.();
-					if ((wasAborted || wasTimedOut) && useProcessGroup && typeof proc.pid === "number" && proc.pid > 0) {
-						try {
-							process.kill(-proc.pid, "SIGKILL");
-						} catch {
-							/* process group already gone */
-						}
-					}
+					killProcessGroupIfTerminated();
 				}, postExitGraceMs);
 				unrefTimer(postExitTimer);
 			});
@@ -405,6 +381,7 @@ export async function runSingleAgent(
 				if (settled) return;
 				flushBuffer();
 				finish({ code, signal: terminationSignal });
+				killProcessGroupIfTerminated();
 			});
 			proc.on("error", (error: Error) => {
 				finish({ code: null, signal: null, spawnError: error });

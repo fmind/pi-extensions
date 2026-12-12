@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { validatePathNormalization } from "../shared.ts";
 
 export type AgentScope = "user" | "project" | "both";
 
@@ -26,7 +27,18 @@ export interface AgentDiscoveryResult {
 	projectAgentsDir: string | null;
 }
 
+export interface ResolvedAgent {
+	agent?: AgentConfig;
+	available: AgentConfig[];
+	cwd: string;
+	workspaceRoot?: string;
+	requestedCwd?: string;
+	cwdError?: string;
+}
+
 const DEFAULT_PROJECT_AGENT_TOOLS: readonly string[] = ["read", "grep", "find", "ls"];
+const MAX_AGENT_FILE_BYTES = 256 * 1024;
+const MAX_AGENT_FILES = 64;
 
 const VALID_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const VALID_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
@@ -90,6 +102,11 @@ function isStrictlyInside(parentDir: string, candidate: string): boolean {
 	return rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
+function isInsideOrEqual(parentDir: string, candidate: string): boolean {
+	const rel = path.relative(parentDir, candidate);
+	return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
 function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig[] {
 	const agents: AgentConfig[] = [];
 
@@ -113,8 +130,11 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 		return agents;
 	}
 
+	let scanned = 0;
 	for (const entry of entries) {
 		if (!entry.name.endsWith(".md")) continue;
+		if (scanned >= MAX_AGENT_FILES) break;
+		scanned++;
 		// Reject symlinks in project-local agent dirs so untrusted targets cannot escape the repo boundary.
 		if (source === "project" ? !entry.isFile() : !entry.isFile() && !entry.isSymbolicLink()) continue;
 
@@ -122,9 +142,17 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 		let resolvedFilePath: string | undefined;
 		if (source === "project") {
 			try {
-				if (!fs.lstatSync(filePath).isFile()) continue;
+				const st = fs.lstatSync(filePath);
+				if (!st.isFile() || st.size > MAX_AGENT_FILE_BYTES) continue;
 				resolvedFilePath = fs.realpathSync(filePath);
 				if (!realDir || !isStrictlyInside(realDir, resolvedFilePath)) continue;
+			} catch {
+				continue;
+			}
+		} else {
+			try {
+				const st = fs.statSync(filePath);
+				if (!st.isFile() || st.size > MAX_AGENT_FILE_BYTES) continue;
 			} catch {
 				continue;
 			}
@@ -236,29 +264,106 @@ export const BUILTIN_USER_AGENTS: readonly AgentConfig[] = [
 ];
 
 export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryResult {
-	const userDir = path.join(getAgentDir(), "agents");
-	const projectAgentsDir = findNearestProjectAgentsDir(cwd);
-
 	if (scope !== "user" && scope !== "project" && scope !== "both") {
-		return { agents: [], projectAgentsDir };
+		return { agents: [], projectAgentsDir: null };
 	}
 
+	const userDir = path.join(getAgentDir(), "agents");
+	const projectAgentsDir = scope === "user" ? null : findNearestProjectAgentsDir(cwd);
 	const userAgents = scope === "project" ? [] : loadAgentsFromDir(userDir, "user");
-	const projectAgents =
-		(scope === "project" || scope === "both") && projectAgentsDir ? loadAgentsFromDir(projectAgentsDir, "project") : [];
+	const projectAgents = projectAgentsDir ? loadAgentsFromDir(projectAgentsDir, "project") : [];
 
 	const agentMap = new Map<string, AgentConfig>();
-
-	if (scope === "both") {
+	if (scope !== "project") {
 		for (const agent of BUILTIN_USER_AGENTS) agentMap.set(agent.name, agent);
 		for (const agent of userAgents) agentMap.set(agent.name, agent);
-		for (const agent of projectAgents) agentMap.set(agent.name, agent);
-	} else if (scope === "user") {
-		for (const agent of BUILTIN_USER_AGENTS) agentMap.set(agent.name, agent);
-		for (const agent of userAgents) agentMap.set(agent.name, agent);
-	} else if (scope === "project") {
+	}
+	if (scope !== "user") {
 		for (const agent of projectAgents) agentMap.set(agent.name, agent);
 	}
 
 	return { agents: Array.from(agentMap.values()), projectAgentsDir };
+}
+
+export function resolveAgent(
+	defaultCwd: string,
+	scope: AgentScope,
+	name: string,
+	cwd?: string,
+	discoveryCache?: Map<string, AgentDiscoveryResult>,
+): ResolvedAgent {
+	let realBase: string;
+	try {
+		realBase = fs.realpathSync(defaultCwd);
+	} catch {
+		return { available: [], cwd: path.resolve(defaultCwd), cwdError: `Invalid workspace directory: ${defaultCwd}` };
+	}
+
+	if (cwd !== undefined) {
+		if (typeof cwd !== "string") {
+			return { available: [], cwd: realBase, cwdError: "Subagent cwd must be a string" };
+		}
+		const cwdValidationErr = validatePathNormalization(cwd, "subagent cwd", {
+			rejectEmpty: true,
+			rejectTilde: true,
+		});
+		if (cwdValidationErr) {
+			return { available: [], cwd: realBase, cwdError: cwdValidationErr };
+		}
+	}
+
+	const candidate = path.resolve(realBase, cwd ?? ".");
+	let realTarget: string;
+	try {
+		if (!fs.statSync(candidate).isDirectory()) {
+			return { available: [], cwd: realBase, cwdError: `Subagent cwd is not a directory: ${cwd}` };
+		}
+		realTarget = fs.realpathSync(candidate);
+	} catch {
+		return { available: [], cwd: realBase, cwdError: `Subagent cwd does not exist: ${cwd ?? defaultCwd}` };
+	}
+
+	if (!isInsideOrEqual(realBase, realTarget)) {
+		return {
+			available: [],
+			cwd: realBase,
+			cwdError: `Subagent cwd must stay inside the current workspace (${realBase}): ${cwd}`,
+		};
+	}
+
+	const cacheKey = `${scope}\0${realTarget}`;
+	let discovery = discoveryCache?.get(cacheKey);
+	if (!discovery) {
+		discovery = discoverAgents(realTarget, scope);
+		discoveryCache?.set(cacheKey, discovery);
+	}
+	return {
+		agent: discovery.agents.find((c) => c.name === name),
+		available: discovery.agents,
+		cwd: realTarget,
+		workspaceRoot: realBase,
+		requestedCwd: cwd,
+	};
+}
+
+export function revalidateWorkspaceCwd(resolvedAgent: ResolvedAgent): string | undefined {
+	const workspaceRoot = resolvedAgent.workspaceRoot;
+	if (!workspaceRoot) return undefined;
+	try {
+		if (!fs.lstatSync(resolvedAgent.cwd).isDirectory()) {
+			return `Subagent cwd is no longer a real directory: ${resolvedAgent.requestedCwd ?? resolvedAgent.cwd}`;
+		}
+		const freshBase = fs.realpathSync(workspaceRoot);
+		const candidate = path.resolve(freshBase, resolvedAgent.requestedCwd ?? ".");
+		if (!fs.statSync(candidate).isDirectory()) {
+			return `Subagent cwd is no longer a directory: ${resolvedAgent.requestedCwd ?? resolvedAgent.cwd}`;
+		}
+		const freshReal = fs.realpathSync(candidate);
+		if (freshReal !== resolvedAgent.cwd || !isInsideOrEqual(freshBase, freshReal)) {
+			return `Subagent cwd changed or escaped workspace (${freshBase}): ${resolvedAgent.requestedCwd ?? resolvedAgent.cwd}`;
+		}
+		return undefined;
+	} catch {
+		return `Subagent cwd could not be re-validated before spawn: ${resolvedAgent.requestedCwd ?? resolvedAgent.cwd}`;
+	}
 }

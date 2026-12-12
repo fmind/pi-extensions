@@ -62,6 +62,7 @@ describe("guard extension", () => {
 		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-test-"));
 		const prevGuardPy = process.env.FMIND_GUARD_PY;
 		try {
+			const probeCountFile = path.join(tmp, "probe_count.txt");
 			const stubGuard = path.join(tmp, "stub_guard.py");
 			fs.writeFileSync(
 				stubGuard,
@@ -69,9 +70,15 @@ describe("guard extension", () => {
 					"import json, sys",
 					'assert sys.argv[1:] == ["pi"]',
 					"req = json.loads(sys.stdin.read())",
-					'tool, inp = req["tool"], req["input"]',
-					'if tool == "read" and inp.get("path") == "README.md":',
+					'tool, inp, cwd = req["tool"], req["input"], req["cwd"]',
+					`with open(${JSON.stringify(probeCountFile)}, "a") as fh: fh.write(f"{tool}:{inp.get('cwd', '')}\\n")`,
+					'if tool in ("read", "write", "edit", "grep", "find", "ls", "transcribe_file") and inp.get("path") == "README.md":',
 					'    out = {"decision": "allow"}',
+					'elif tool == "bash" and inp.get("command") == "mkdir -p ." and "cwd" not in inp:',
+					'    if cwd.endswith("/protected"):',
+					'        out = {"decision": "deny", "label": "protected cwd", "reason": "Blocked protected ctx.cwd"}',
+					"    else:",
+					'        out = {"decision": "allow"}',
 					'elif tool == "bash" and inp.get("command") == "mkdir -p ." and inp.get("cwd") == "src":',
 					'    out = {"decision": "allow"}',
 					'elif tool == "bash" and inp.get("command") == "mkdir -p ." and inp.get("cwd") in (".agents", ".copilot"):',
@@ -110,8 +117,42 @@ describe("guard extension", () => {
 			});
 
 			assert.equal(await handler({ toolName: "web_search", input: {} }, headless), undefined);
-			assert.equal(await handler({ toolName: "read", input: { path: "README.md" } }, headless), undefined);
-			assert.equal((await handler({ toolName: "read", input: { path: "~/.ssh/id_ed25519" } }, headless))?.block, true);
+			// Every guarded file/search tool must delegate allow and deny decisions to guard.py
+			for (const fileTool of ["read", "write", "edit", "grep", "find", "ls", "transcribe_file"]) {
+				assert.equal(await handler({ toolName: fileTool, input: { path: "README.md" } }, headless), undefined);
+				assert.equal(
+					(await handler({ toolName: fileTool, input: { path: "~/.ssh/id_ed25519" } }, headless))?.block,
+					true,
+					`expected ${fileTool} to block protected path`,
+				);
+			}
+			// Normal grep regex with spaces or colons must not be falsely blocked by path normalization checks
+			assert.equal(
+				await handler({ toolName: "grep", input: { path: "README.md", pattern: "http://example.com " } }, headless),
+				undefined,
+			);
+			// Parser-differential paths (whitespace, C0/C1 control chars, bare @, @ + whitespace, URI schemes) must fail closed BEFORE guard.py
+			fs.writeFileSync(probeCountFile, "");
+			for (const badPath of [
+				"README.md ",
+				" README.md",
+				"@",
+				"@ README.md",
+				"file:///tmp",
+				"@file:///tmp",
+				"\x1ffile:///tmp",
+				"\x85file:///tmp",
+				"@\x1ffile:///tmp",
+			]) {
+				const res = await handler({ toolName: "read", input: { path: badPath } }, headless);
+				assert.equal(res?.block, true, `expected parser-differential path blocked: ${JSON.stringify(badPath)}`);
+				assert.match(res.reason, /whitespace|control characters|bare @|URI scheme/i);
+			}
+			assert.equal(
+				fs.readFileSync(probeCountFile, "utf8"),
+				"",
+				"parser-differential file paths must block before guard.py",
+			);
 
 			// Confirm behavior + AbortSignal forwarding
 			assert.equal(
@@ -136,18 +177,102 @@ describe("guard extension", () => {
 			assert.equal(psRes?.block, true);
 			assert.match(psRes.reason, /powershell/i);
 
-			// Subagent cwd must be validated via guard engine (single, parallel, chain, non-string)
+			// Subagent cwd must be validated via guard engine (single, parallel, chain, omitted cwd, parser differentials)
 			assert.equal(
 				await handler({ toolName: "subagent", input: { agent: "worker", task: "x", cwd: "src" } }, headless),
 				undefined,
 			);
+			// Omitted cwd must still invoke baseline guard.py probe against ctx.cwd (allow safe cwd, deny protected cwd)
+			assert.equal(await handler({ toolName: "subagent", input: { agent: "worker", task: "x" } }, headless), undefined);
+			const protectedCtx = makeCtx(path.join(tmp, "protected"), { hasUI: false });
+			const subProtectedCtx = await handler(
+				{ toolName: "subagent", input: { agent: "worker", task: "x" } },
+				protectedCtx,
+			);
+			assert.equal(subProtectedCtx?.block, true);
+			assert.match(subProtectedCtx.reason, /protected cwd/i);
+			// Mixed-cwd tasks and decoy top-level cwd paired with omitted item cwd must still probe protected ctx.cwd
+			const mixedProtected = await handler(
+				{
+					toolName: "subagent",
+					input: {
+						tasks: [
+							{ agent: "worker", task: "a", cwd: "src" },
+							{ agent: "worker", task: "b" },
+						],
+					},
+				},
+				protectedCtx,
+			);
+			assert.equal(mixedProtected?.block, true);
+			assert.match(mixedProtected.reason, /protected cwd/i);
+			const decoyTopLevelCwd = await handler(
+				{
+					toolName: "subagent",
+					input: {
+						cwd: "src",
+						tasks: [{ agent: "worker", task: "x" }],
+					},
+				},
+				protectedCtx,
+			);
+			assert.equal(decoyTopLevelCwd?.block, true);
+			assert.match(decoyTopLevelCwd.reason, /protected cwd/i);
+
+			// Deduplicate identical subagent cwds so parallel tasks only probe once
+			fs.writeFileSync(probeCountFile, "");
+			assert.equal(
+				await handler(
+					{
+						toolName: "subagent",
+						input: {
+							tasks: [
+								{ agent: "worker", task: "a", cwd: "src" },
+								{ agent: "worker", task: "b", cwd: "src" },
+							],
+						},
+					},
+					headless,
+				),
+				undefined,
+			);
+			assert.equal(fs.readFileSync(probeCountFile, "utf8").trim().split("\n").length, 1);
+
+			// Subagent parser-differential cwds and malformed task/chain containers must fail closed BEFORE guard.py
+			fs.writeFileSync(probeCountFile, "");
+			for (const badCwd of [
+				"",
+				" ",
+				"src ",
+				" src",
+				"file:///tmp",
+				"~/safe",
+				"\x1ffile:///tmp",
+				"\x85file:///tmp",
+				"\x1f~/safe",
+			]) {
+				const badRes = await handler(
+					{ toolName: "subagent", input: { agent: "worker", task: "x", cwd: badCwd } },
+					headless,
+				);
+				assert.equal(badRes?.block, true, `expected subagent cwd blocked: ${JSON.stringify(badCwd)}`);
+				assert.match(badRes.reason, /empty|whitespace|control characters|URI scheme|tilde/i);
+			}
+			assert.equal((await handler({ toolName: "subagent", input: { tasks: "not-an-array" } }, headless))?.block, true);
+			assert.equal((await handler({ toolName: "subagent", input: { chain: [null] } }, headless))?.block, true);
+			assert.equal(
+				fs.readFileSync(probeCountFile, "utf8"),
+				"",
+				"subagent parser-differential cwds must block before guard.py",
+			);
+
 			const subBlocked = await handler(
-				{ toolName: "subagent", input: { agent: "worker", task: "x", cwd: "~/.ssh" } },
+				{ toolName: "subagent", input: { agent: "worker", task: "x", cwd: "/etc" } },
 				headless,
 			);
 			assert.equal(subBlocked?.block, true);
 			const subParallelBlocked = await handler(
-				{ toolName: "subagent", input: { tasks: [{ agent: "worker", task: "x", cwd: "~/.pi/agent" }] } },
+				{ toolName: "subagent", input: { tasks: [{ agent: "worker", task: "x", cwd: ".agents" }] } },
 				headless,
 			);
 			assert.equal(subParallelBlocked?.block, true);
@@ -181,11 +306,17 @@ describe("guard extension", () => {
 			assert.match(crashRes.reason ?? "", /exit 2/);
 			assert.match(crashRes.reason ?? "", /policy parse boom/);
 
-			// Missing script fails closed with script diagnostic
+			// Missing script fails closed with script diagnostic (including subagent with omitted cwd)
 			process.env.FMIND_GUARD_PY = `${stubGuard}.missing`;
 			const missingRes = await evaluateGuard("read", { path: "README.md" }, tmp);
 			assert.equal(missingRes.decision, "deny");
 			assert.match(missingRes.reason ?? "", /stub_guard\.py\.missing/);
+			const missingSubagentRes = await handler(
+				{ toolName: "subagent", input: { agent: "worker", task: "x" } },
+				headless,
+			);
+			assert.equal(missingSubagentRes?.block, true);
+			assert.match(missingSubagentRes.reason, /stub_guard\.py\.missing/);
 
 			// Sync spawn failure (NUL byte in argv) fails closed without TDZ ReferenceError
 			const nulRes = await evaluateGuard("read", { path: "README.md" }, tmp, new AbortController().signal, {

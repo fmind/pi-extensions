@@ -8,9 +8,10 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionTheme, ToolRenderContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { formatExpandHint, sanitizeTerminalText } from "../shared.ts";
 import { DEFAULT_FETCH_TIMEOUT_MS, executeWebFetch } from "./fetch.ts";
 
 const DEFAULT_MODEL = "gemini-3.8-flash";
@@ -71,6 +72,52 @@ function sanitizeDomainFilter(raw: string | undefined): string | undefined {
 	return DOMAIN_RE.test(candidate) ? candidate.toLowerCase() : undefined;
 }
 
+function searchError(text: string, details: Record<string, unknown>) {
+	return {
+		content: [{ type: "text" as const, text }],
+		details: { ...details, isError: true },
+		isError: true,
+	};
+}
+
+function sanitizeCitation(title: string | undefined, rawUri: string): { title: string; uri: string } | null {
+	let parsed: URL;
+	try {
+		parsed = new URL(rawUri);
+	} catch {
+		return null;
+	}
+	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+	const safeUri = parsed.toString().replace(/\(/g, "%28").replace(/\)/g, "%29");
+	const safeTitle = sanitizeTerminalText(title || safeUri, true)
+		.replace(/\\/g, "\\\\")
+		.replace(/\[/g, "\\[")
+		.replace(/\]/g, "\\]");
+	return { title: safeTitle || safeUri, uri: safeUri };
+}
+
+function renderWebToolResult(
+	summary: string,
+	failed: boolean,
+	result: { content: Array<{ type: string; text?: string }> },
+	expanded: boolean,
+	theme: ExtensionTheme,
+	context: ToolRenderContext | undefined,
+): Text {
+	const text = result.content[0]?.type === "text" ? sanitizeTerminalText(result.content[0].text ?? "") : "";
+	if (expanded) {
+		return new Text(text ? `${summary}\n${text}` : summary, 0, 0);
+	}
+	if (failed && text) {
+		const firstLine = text.split("\n")[0]?.trim() ?? "";
+		const preview = firstLine.length > 120 ? `${firstLine.slice(0, 120)}...` : firstLine;
+		const multiline = text.includes("\n") || firstLine.length > 120;
+		const hint = multiline ? `\n${theme.fg("muted", formatExpandHint(context))}` : "";
+		return new Text(`${summary}\n${theme.fg("error", preview)}${hint}`, 0, 0);
+	}
+	return new Text(`${summary} ${theme.fg("muted", formatExpandHint(context))}`, 0, 0);
+}
+
 export function readAdcQuotaProject(adcPath?: string): string | undefined {
 	const resolved =
 		adcPath ||
@@ -91,12 +138,14 @@ export default function (pi: ExtensionAPI) {
 	let cachedToken: CachedValue<string> | undefined;
 	let cachedProject: CachedValue<string> | undefined;
 
-	async function resolveAdcProject(signal?: AbortSignal): Promise<string | undefined> {
+	async function resolveAdcProject(
+		adcQuotaProject: string | undefined,
+		signal?: AbortSignal,
+	): Promise<string | undefined> {
 		const envProject =
 			process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT || process.env.ANTIGRAVITY_CLOUD_PROJECT;
 		if (envProject?.trim()) return envProject.trim();
-		const adcProject = readAdcQuotaProject();
-		if (adcProject) return adcProject;
+		if (adcQuotaProject) return adcQuotaProject;
 		if (isCacheFresh(cachedProject)) {
 			return cachedProject.value;
 		}
@@ -151,7 +200,8 @@ export default function (pi: ExtensionAPI) {
 			const prompt = safeDomain
 				? `Answer concisely with citations, prioritizing site:${safeDomain}: ${params.query}`
 				: `Answer concisely with citations: ${params.query}`;
-			const project = await resolveAdcProject(signal);
+			const adcQuotaProject = readAdcQuotaProject();
+			const project = await resolveAdcProject(adcQuotaProject, signal);
 			const location = process.env.GOOGLE_CLOUD_LOCATION || "global";
 			const model = process.env.PI_WEB_SEARCH_MODEL || DEFAULT_MODEL;
 			const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -165,7 +215,7 @@ export default function (pi: ExtensionAPI) {
 					const token = await getAdcToken(signal);
 					url = resolveVertexEndpoint(project, location, model);
 					headers.Authorization = `Bearer ${token}`;
-					const quotaProject = process.env.GOOGLE_CLOUD_QUOTA_PROJECT || readAdcQuotaProject();
+					const quotaProject = process.env.GOOGLE_CLOUD_QUOTA_PROJECT || adcQuotaProject;
 					if (quotaProject) {
 						headers["x-goog-user-project"] = quotaProject;
 					}
@@ -173,11 +223,9 @@ export default function (pi: ExtensionAPI) {
 				} catch (error) {
 					if (!apiKey || signal?.aborted) {
 						const msg = error instanceof Error ? error.message : String(error);
-						return {
-							content: [{ type: "text", text: `web_search authentication failed: ${msg}` }],
-							details: { error: "auth_failed", isError: true },
-							isError: true,
-						};
+						return searchError(`web_search authentication failed: ${sanitizeTerminalText(msg, true)}`, {
+							error: "auth_failed",
+						});
 					}
 				}
 			}
@@ -188,16 +236,10 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (!url) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: "web_search requires Google ADC with a configured GCP project (`gcloud auth application-default login` + `gcloud config set project` or `GOOGLE_CLOUD_PROJECT`) or `GEMINI_API_KEY`.",
-						},
-					],
-					details: { error: "missing_credentials", isError: true },
-					isError: true,
-				};
+				return searchError(
+					"web_search requires Google ADC with a configured GCP project (`gcloud auth application-default login` + `gcloud config set project` or `GOOGLE_CLOUD_PROJECT`) or `GEMINI_API_KEY`.",
+					{ error: "missing_credentials" },
+				);
 			}
 
 			const timeoutSignal = AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS);
@@ -218,11 +260,9 @@ export default function (pi: ExtensionAPI) {
 				rawBody = await response.text();
 			} catch (error) {
 				const msg = error instanceof Error ? error.message : String(error);
-				return {
-					content: [{ type: "text", text: `web_search request failed: ${msg}` }],
-					details: { error: "request_failed", isError: true },
-					isError: true,
-				};
+				return searchError(`web_search request failed: ${sanitizeTerminalText(msg, true)}`, {
+					error: "request_failed",
+				});
 			}
 			let payload: GenerateContentResponse | undefined;
 			try {
@@ -233,36 +273,33 @@ export default function (pi: ExtensionAPI) {
 			if (!response.ok) {
 				if (response.status === 401) cachedToken = undefined;
 				const fallback = rawBody.trim().slice(0, 200);
-				const msg = payload?.error?.message || fallback || `HTTP ${response.status}`;
-				return {
-					content: [{ type: "text", text: `web_search failed (${response.status}): ${msg}` }],
-					details: { status: response.status, isError: true },
-					isError: true,
-				};
+				const msg = sanitizeTerminalText(payload?.error?.message || fallback || `HTTP ${response.status}`, true);
+				return searchError(`web_search failed (${response.status}): ${msg}`, { status: response.status });
 			}
 			if (!payload) {
-				return {
-					content: [{ type: "text", text: `web_search failed: invalid JSON response (HTTP ${response.status})` }],
-					details: { status: response.status, isError: true },
-					isError: true,
-				};
+				return searchError(`web_search failed: invalid JSON response (HTTP ${response.status})`, {
+					status: response.status,
+				});
 			}
 
 			const candidate = payload.candidates?.[0];
-			const answer =
+			const rawAnswer =
 				candidate?.content?.parts
 					?.map((part) => part.text ?? "")
 					.filter(Boolean)
 					.join("\n")
 					.trim() || "(no grounded answer returned)";
+			const answer = sanitizeTerminalText(rawAnswer) || "(no grounded answer returned)";
 
 			const sources: Array<{ title: string; uri: string }> = [];
 			const seen = new Set<string>();
 			for (const chunk of candidate?.groundingMetadata?.groundingChunks ?? []) {
-				const uri = chunk.web?.uri;
-				if (!uri || seen.has(uri)) continue;
-				seen.add(uri);
-				sources.push({ title: chunk.web?.title || uri, uri });
+				const rawUri = chunk.web?.uri;
+				if (!rawUri) continue;
+				const citation = sanitizeCitation(chunk.web?.title, rawUri);
+				if (!citation || seen.has(citation.uri)) continue;
+				seen.add(citation.uri);
+				sources.push(citation);
 			}
 
 			const queries = candidate?.groundingMetadata?.webSearchQueries ?? [];
@@ -309,20 +346,23 @@ export default function (pi: ExtensionAPI) {
 			};
 		},
 		renderCall(args, theme) {
-			const safeArgs = args ?? {};
-			const query = safeArgs.query || "...";
-			const q = safeArgs.domain ? `${query} (site:${safeArgs.domain})` : query;
+			const safeArgs = args && typeof args === "object" ? args : {};
+			const query = typeof safeArgs.query === "string" ? sanitizeTerminalText(safeArgs.query, true) : "";
+			const domain = typeof safeArgs.domain === "string" ? sanitizeTerminalText(safeArgs.domain, true) : "";
+			const label = query || "...";
+			const q = domain ? `${label} (site:${domain})` : label;
 			return new Text(theme.fg("toolTitle", theme.bold("web_search ")) + theme.fg("muted", q), 0, 0);
 		},
-		renderResult(result, { expanded }, theme) {
+		renderResult(result, { expanded }, theme, context) {
 			const details = result.details as { sourceCount?: number; backend?: string } | undefined;
-			const summary =
-				details?.sourceCount !== undefined
-					? theme.fg("muted", `${details.sourceCount} sources · ${details.backend ?? "google"}`)
-					: theme.fg("error", "search failed");
-			if (!expanded) return new Text(summary, 0, 0);
-			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-			return new Text(`${summary}\n${text}`, 0, 0);
+			const failed = Boolean(result.isError || details?.sourceCount === undefined);
+			const summary = !failed
+				? theme.fg(
+						"muted",
+						`${details!.sourceCount} sources · ${sanitizeTerminalText(details!.backend ?? "google", true)}`,
+					)
+				: theme.fg("error", "search failed");
+			return renderWebToolResult(summary, failed, result, expanded, theme, context);
 		},
 	});
 
@@ -340,18 +380,17 @@ export default function (pi: ExtensionAPI) {
 			return executeWebFetch(params.url, params.maxChars, signal);
 		},
 		renderCall(args, theme) {
-			const url = args?.url || "...";
+			const rawUrl = args && typeof args === "object" && typeof args.url === "string" ? args.url : "";
+			const url = sanitizeTerminalText(rawUrl, true) || "...";
 			return new Text(theme.fg("toolTitle", theme.bold("web_fetch ")) + theme.fg("muted", url), 0, 0);
 		},
-		renderResult(result, { expanded }, theme) {
+		renderResult(result, { expanded }, theme, context) {
 			const details = result.details as { chars?: number; truncated?: boolean } | undefined;
-			const summary =
-				details?.chars !== undefined
-					? theme.fg("muted", `${details.chars} chars${details.truncated ? " (truncated)" : ""}`)
-					: theme.fg("error", "fetch failed");
-			if (!expanded) return new Text(summary, 0, 0);
-			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-			return new Text(`${summary}\n${text}`, 0, 0);
+			const failed = Boolean(result.isError || details?.chars === undefined);
+			const summary = !failed
+				? theme.fg("muted", `${details!.chars} chars${details!.truncated ? " (truncated)" : ""}`)
+				: theme.fg("error", "fetch failed");
+			return renderWebToolResult(summary, failed, result, expanded, theme, context);
 		},
 	});
 }

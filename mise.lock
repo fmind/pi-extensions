@@ -71,6 +71,48 @@ checksum_source = "mise-versions"
 url = "https://github.com/dprint/dprint/releases/download/0.66.1/dprint-aarch64-apple-darwin.zip"
 url_api = "https://api.github.com/repos/dprint/dprint/releases/assets/818551039"
 
+[[tools."github:earendil-works/pi"]]
+version = "1.8.0"
+backend = "github:earendil-works/pi"
+specifiers = ["1.8.0"]
+
+[tools."github:earendil-works/pi".options]
+asset_pattern = "pi-linux-arm64.tar.gz"
+
+[tools."github:earendil-works/pi"."platforms.linux-arm64"]
+checksum = "sha256:028f26cc2d025091b994193660d5dc08ad50a71b4ec14928661ae3c9ab6e2f9e"
+checksum_source = "mise-versions"
+url = "https://github.com/earendil-works/pi/releases/download/v1.8.0/pi-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/earendil-works/pi/releases/assets/827051931"
+
+[[tools."github:earendil-works/pi"]]
+version = "1.8.0"
+backend = "github:earendil-works/pi"
+specifiers = ["1.8.0"]
+
+[tools."github:earendil-works/pi".options]
+asset_pattern = "pi-linux-x64.tar.gz"
+
+[tools."github:earendil-works/pi"."platforms.linux-x64"]
+checksum = "sha256:acb943e33e71fe6f4db786f869724d3f43fa20dccac5d6b6b7e0d7461831a2f0"
+checksum_source = "mise-versions"
+url = "https://github.com/earendil-works/pi/releases/download/v1.8.0/pi-linux-x64.tar.gz"
+url_api = "https://api.github.com/repos/earendil-works/pi/releases/assets/827051935"
+
+[[tools."github:earendil-works/pi"]]
+version = "1.8.0"
+backend = "github:earendil-works/pi"
+specifiers = ["1.8.0"]
+
+[tools."github:earendil-works/pi".options]
+asset_pattern = "pi-darwin-arm64.tar.gz"
+
+[tools."github:earendil-works/pi"."platforms.macos-arm64"]
+checksum = "sha256:d5e34f47eea56ec0aad6ef1a3bebb7256dc33392cae5b642f51a35a8443604c4"
+checksum_source = "mise-versions"
+url = "https://github.com/earendil-works/pi/releases/download/v1.8.0/pi-darwin-arm64.tar.gz"
+url_api = "https://api.github.com/repos/earendil-works/pi/releases/assets/827051933"
+
 [[tools."github:github/gh-actions-lock"]]
 version = "0.5.1"
 backend = "github:github/gh-actions-lock"
