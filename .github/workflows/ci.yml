@@ -24,11 +24,11 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install mise and locked tools
-        uses: fmind/.github/actions/setup-mise@v2.1.0
+        uses: fmind/.github/actions/setup-mise@9f3f8893a61fb3529ec60508639f95f360c7badd # v2.1.0
       - name: Run repository gate
         run: mise run all
       - name: Verify working tree is clean

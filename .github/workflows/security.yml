@@ -14,7 +14,6 @@ jobs:
     permissions:
       contents: read
     with:
-      mise-version: "2026.12.3"
-      tools: betterleaks github:github/gh-actions-lock jactionlint shellcheck
+      tools: betterleaks jactionlint shellcheck
       run-network: false
       run-actions-online: true
