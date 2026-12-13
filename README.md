@@ -4,7 +4,6 @@ Personal, zero-dependency TypeScript extensions for the [Pi coding agent](https:
 
 ## Included Extensions
 
-- **`extensions/guard.ts`**: Fail-closed Pi tool-call guard delegating to `~/.gemini/antigravity-cli/guard.py` (overridable via `FMIND_GUARD_PY`).
 - **`extensions/notify.ts`**: Emits sanitized OSC 777/99 terminal alerts in TUI mode outside Zellij.
 - **`extensions/subagent/`**: Spawns isolated `pi --mode json -p --no-session --no-approve --exclude-tools subagent` workers confined to the current workspace.
 - **`extensions/web-search/`**: Vertex AI ADC (or Gemini API) `web_search` and SSRF-pinned `web_fetch`.
