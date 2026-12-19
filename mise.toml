@@ -24,7 +24,7 @@ biome = "2.6.10"
 dprint = "0.66.1"
 jactionlint = "2.7.0"
 lefthook = "2.3.1"
-node = "26.14.0"
+node = "26.15.1"
 shellcheck = "0.12.0"
 
 [tools."github:earendil-works/pi"]
