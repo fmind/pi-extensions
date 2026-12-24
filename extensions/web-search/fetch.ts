@@ -66,10 +66,12 @@ function parseIPv6Hextets(host: string): number[] | null {
 }
 
 export function isPrivateHost(hostname: string): boolean {
+	if (hostname.includes("%")) {
+		return true;
+	}
 	const host = hostname
 		.toLowerCase()
 		.replace(/^\[|\]$/g, "")
-		.replace(/%.*$/, "")
 		.replace(/\.+$/, "");
 	if (
 		!host ||

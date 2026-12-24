@@ -178,20 +178,31 @@ function renderFallback(result: AgentToolResult<any>): Text {
 	return new Text(text || "(no output)", 0, 0);
 }
 
-function renderDisplayItems(items: DisplayItem[], expanded: boolean, theme: RenderTheme, limit?: number): string {
+function renderDisplayItems(
+	items: DisplayItem[],
+	expanded: boolean,
+	theme: RenderTheme,
+	limit?: number,
+): { text: string; clipped: boolean } {
 	const toShow = limit ? items.slice(-limit) : items;
 	const skipped = limit && items.length > limit ? items.length - limit : 0;
+	let clipped = skipped > 0;
 	let text = skipped > 0 ? theme.fg("muted", `... ${skipped} earlier items\n`) : "";
 	for (const item of toShow) {
 		if (item.type === "text") {
 			const clean = sanitizeTerminalText(item.text);
-			const preview = expanded ? clean : clean.split("\n").slice(0, 3).join("\n");
-			text += `${theme.fg("toolOutput", preview)}\n`;
+			const lines = clean.split("\n");
+			if (!expanded && lines.length > 3) {
+				clipped = true;
+				text += `${theme.fg("toolOutput", lines.slice(0, 3).join("\n"))}\n${theme.fg("muted", "...")}\n`;
+			} else {
+				text += `${theme.fg("toolOutput", clean)}\n`;
+			}
 		} else {
 			text += `${theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme))}\n`;
 		}
 	}
-	return text.trimEnd();
+	return { text: text.trimEnd(), clipped };
 }
 
 function appendDiagnostics(container: Container, r: SingleResult, theme: RenderTheme): void {
@@ -263,7 +274,7 @@ function renderCollapsedMulti(
 		const failed = isFailedResult(r);
 		text += `\n\n${heading(r)}`;
 		if (displayItems.length > 0) {
-			text += `\n${renderDisplayItems(displayItems, options.expanded, theme, 5)}`;
+			text += `\n${renderDisplayItems(displayItems, options.expanded, theme, 5).text}`;
 			if (failed) text += `\n${theme.fg("error", sanitizeTerminalText(getFailureSummary(r)))}`;
 		} else {
 			let summary = "(no output)";
@@ -369,12 +380,18 @@ export function renderSubagentResult(
 		}
 
 		let text = header;
-		if (isError) text += `\n${theme.fg("error", sanitizeTerminalText(getFailureSummary(r)))}`;
-		else if (displayItems.length === 0) text += `\n${theme.fg("muted", "(no output)")}`;
-		else {
-			text += `\n${renderDisplayItems(displayItems, false, theme, COLLAPSED_ITEM_COUNT)}`;
-			if (displayItems.length > COLLAPSED_ITEM_COUNT) text += `\n${theme.fg("muted", expandHint)}`;
+		let showExpandHint = false;
+		if (isError) {
+			text += `\n${theme.fg("error", sanitizeTerminalText(getFailureSummary(r)))}`;
+			showExpandHint = displayItems.length > 0 || Boolean(r.stderr.trim() || r.errorMessage || r.terminationSignal);
+		} else if (displayItems.length === 0) {
+			text += `\n${theme.fg("muted", "(no output)")}`;
+		} else {
+			const rendered = renderDisplayItems(displayItems, false, theme, COLLAPSED_ITEM_COUNT);
+			text += `\n${rendered.text}`;
+			showExpandHint = rendered.clipped;
 		}
+		if (showExpandHint) text += `\n${theme.fg("muted", expandHint)}`;
 		const usageStr = formatUsageStats(r.usage, r.model);
 		if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
 		return new Text(text, 0, 0);

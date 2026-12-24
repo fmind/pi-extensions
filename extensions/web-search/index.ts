@@ -196,12 +196,18 @@ export default function (pi: ExtensionAPI) {
 			domain: Type.Optional(Type.String({ description: "Optional domain to prioritize (e.g., docs.python.org)" })),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
+			if (signal?.aborted) {
+				return searchError("web_search aborted", { error: "aborted" });
+			}
 			const safeDomain = sanitizeDomainFilter(params.domain);
 			const prompt = safeDomain
 				? `Answer concisely with citations, prioritizing site:${safeDomain}: ${params.query}`
 				: `Answer concisely with citations: ${params.query}`;
 			const adcQuotaProject = readAdcQuotaProject();
 			const project = await resolveAdcProject(adcQuotaProject, signal);
+			if (signal?.aborted) {
+				return searchError("web_search aborted", { error: "aborted" });
+			}
 			const location = process.env.GOOGLE_CLOUD_LOCATION || "global";
 			const model = process.env.PI_WEB_SEARCH_MODEL || DEFAULT_MODEL;
 			const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -221,7 +227,10 @@ export default function (pi: ExtensionAPI) {
 					}
 					usingVertex = true;
 				} catch (error) {
-					if (!apiKey || signal?.aborted) {
+					if (signal?.aborted) {
+						return searchError("web_search aborted", { error: "aborted" });
+					}
+					if (!apiKey) {
 						const msg = error instanceof Error ? error.message : String(error);
 						return searchError(`web_search authentication failed: ${sanitizeTerminalText(msg, true)}`, {
 							error: "auth_failed",
@@ -318,20 +327,24 @@ export default function (pi: ExtensionAPI) {
 				const cacheRead = usage.cachedContentTokenCount ?? 0;
 				const totalTokens = usage.totalTokenCount ?? input + output;
 				if (totalTokens > 0) {
-					pi.appendUsage({
-						kind: "web_search",
-						provider: usingVertex ? "google-vertex" : "google",
-						model,
-						usage: {
-							input,
-							output,
-							cacheRead,
-							cacheWrite: 0,
-							totalTokens,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-						},
-						note: params.query.slice(0, 80),
-					});
+					try {
+						pi.appendUsage({
+							kind: "web_search",
+							provider: usingVertex ? "google-vertex" : "google",
+							model,
+							usage: {
+								input,
+								output,
+								cacheRead,
+								cacheWrite: 0,
+								totalTokens,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							note: params.query.slice(0, 80),
+						});
+					} catch {
+						/* ignore stale ExtensionAPI after session replacement/shutdown */
+					}
 				}
 			}
 

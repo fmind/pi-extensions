@@ -16,7 +16,6 @@ import {
 	type JsonAgentSessionEvent,
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
-import { unrefTimer } from "../shared.ts";
 import { type ResolvedAgent, revalidateWorkspaceCwd } from "./agents.ts";
 import {
 	type ChildStatus,
@@ -52,15 +51,29 @@ interface ProcessOutcome {
 	spawnError?: Error;
 }
 
+function unrefTimer(timer: unknown): void {
+	(timer as { unref?: () => void } | undefined)?.unref?.();
+}
+
+function formatTerminalError(cause: string, prior?: string): string {
+	return prior && prior !== cause ? `${cause} (last error: ${prior})` : cause;
+}
+
 export function truncateModelOutput(output: string): string {
 	const initial = truncateHead(output);
 	if (!initial.truncated) return output;
+	const maxBodyBytes = DEFAULT_MAX_BYTES - TRUNCATION_NOTICE_RESERVE;
 	const body = truncateHead(output, {
 		maxLines: DEFAULT_MAX_LINES - 2,
-		maxBytes: DEFAULT_MAX_BYTES - TRUNCATION_NOTICE_RESERVE,
+		maxBytes: maxBodyBytes,
 	});
-	const notice = `[Output truncated: ${initial.totalBytes - body.outputBytes} bytes omitted. Full output preserved in tool details.]`;
-	return body.content ? `${body.content}\n\n${notice}` : notice;
+	if (body.content) {
+		const notice = `[Output truncated: ${initial.totalBytes - body.outputBytes} bytes omitted. Full output preserved in tool details.]`;
+		return `${body.content}\n\n${notice}`;
+	}
+	const { text, omitted } = truncateUtf8Bytes(output, maxBodyBytes);
+	const notice = `[Output truncated: ${omitted} bytes omitted. Full output preserved in tool details.]`;
+	return text ? `${text}\n\n${notice}` : notice;
 }
 
 async function writePromptToTempFile(agentName: string, prompt: string): Promise<{ dir: string; filePath: string }> {
@@ -397,19 +410,29 @@ export async function runSingleAgent(
 		currentResult.terminationSignal = outcome.signal ?? undefined;
 		if (wasAborted) {
 			currentResult.status = "aborted";
-			currentResult.errorMessage ||= "Subagent was aborted";
+			currentResult.errorMessage = formatTerminalError("Subagent was aborted", currentResult.errorMessage);
 		} else if (wasTimedOut) {
 			currentResult.status = "failed";
-			currentResult.errorMessage ||= `Subagent timed out after ${timeoutMs}ms`;
+			currentResult.timedOut = true;
+			currentResult.errorMessage = formatTerminalError(
+				`Subagent timed out after ${timeoutMs}ms`,
+				currentResult.errorMessage,
+			);
 		} else if (outcome.spawnError) {
 			currentResult.status = "failed";
 			currentResult.errorMessage = `Failed to spawn subagent: ${outcome.spawnError.message}`;
 		} else if (outcome.signal) {
 			currentResult.status = "failed";
-			currentResult.errorMessage ||= `Subagent terminated by signal ${outcome.signal}`;
+			currentResult.errorMessage = formatTerminalError(
+				`Subagent terminated by signal ${outcome.signal}`,
+				currentResult.errorMessage,
+			);
 		} else if (outcome.code !== 0) {
 			currentResult.status = "failed";
-			currentResult.errorMessage ||= `Subagent exited with code ${outcome.code}`;
+			currentResult.errorMessage = formatTerminalError(
+				`Subagent exited with code ${outcome.code}`,
+				currentResult.errorMessage,
+			);
 		} else if (currentResult.stopReason === "aborted") {
 			currentResult.status = "aborted";
 		} else if (currentResult.stopReason === "error") {

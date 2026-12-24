@@ -7,8 +7,14 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-w
 import { BUILTIN_USER_AGENTS, discoverAgents, resolveAgent } from "../extensions/subagent/agents.ts";
 import subagentExtension from "../extensions/subagent/index.ts";
 import { formatToolCall, renderSubagentCall, renderSubagentResult } from "../extensions/subagent/render.ts";
-import { applyJsonSessionLine, createResult, runSingleAgent } from "../extensions/subagent/runner.ts";
 import {
+	applyJsonSessionLine,
+	createResult,
+	runSingleAgent,
+	truncateModelOutput,
+} from "../extensions/subagent/runner.ts";
+import {
+	formatFailureStatus,
 	getFinalOutput,
 	MAX_STDERR_BYTES,
 	resolveParallelConcurrency,
@@ -126,7 +132,9 @@ describe("subagent discovery and validation", () => {
 
 	it("confines resolveAgent cwd strictly inside workspace boundary", () => {
 		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-cwd-test-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 		try {
+			process.env.PI_CODING_AGENT_DIR = path.join(tmp, "__empty_user_dir__");
 			const workspace = path.join(tmp, "workspace");
 			const inside = path.join(workspace, "sub");
 			const outside = path.join(tmp, "outside");
@@ -157,6 +165,52 @@ describe("subagent discovery and validation", () => {
 				);
 			}
 		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("loads supagents-style multiline YAML descriptions, block-list tools, and bare model null", () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-yaml-test-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		try {
+			const userAgents = path.join(tmp, "agents");
+			fs.mkdirSync(userAgents, { recursive: true });
+			fs.writeFileSync(
+				path.join(userAgents, "supagent-reviewer.md"),
+				[
+					"---",
+					"name: supagent-reviewer",
+					"description: Fresh-context code and test review for hidden logic bugs, failure-mode",
+					"  hazards, caller fallout, and test theater.",
+					"tools:",
+					"  - read",
+					"  - grep",
+					"model:",
+					"---",
+					"Review carefully.",
+					"",
+				].join("\n"),
+			);
+			fs.writeFileSync(
+				path.join(userAgents, "bad-bool-model.md"),
+				"---\nname: bad-bool-model\ndescription: invalid\nmodel: true\n---\nbody\n",
+			);
+			process.env.PI_CODING_AGENT_DIR = tmp;
+			const discovered = discoverAgents(tmp, "user").agents;
+			const loaded = discovered.find((a) => a.name === "supagent-reviewer");
+			assert.ok(loaded, "expected supagents-style agent with bare model: null to load");
+			assert.equal(loaded.model, undefined);
+			assert.deepEqual(loaded.tools, ["read", "grep"]);
+			assert.match(loaded.description, /failure-mode hazards/);
+			assert.equal(
+				discovered.some((a) => a.name === "bad-bool-model"),
+				false,
+			);
+		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
 	});
@@ -228,9 +282,38 @@ describe("subagent runner, utils, and rendering", () => {
 		assert.equal(lastCode >= 0xd800 && lastCode <= 0xdbff, false);
 
 		assert.equal(resolveParallelConcurrency("llama.cpp", undefined), 1);
+		assert.equal(resolveParallelConcurrency("muse", undefined), 1);
+		assert.equal(resolveParallelConcurrency("muse-inference", undefined), 1);
 		assert.equal(resolveParallelConcurrency("google-vertex", undefined), 4);
 		assert.equal(resolveParallelConcurrency("vllm-mlx", "2"), 2);
 		assert.equal(resolveParallelConcurrency("google-vertex", "99"), 4);
+		assert.equal(resolveParallelConcurrency("custom-openai", undefined, { baseUrl: "http://127.0.0.1:8000/v1" }), 1);
+		assert.equal(resolveParallelConcurrency("custom-openai", undefined, { baseUrl: "http://localhost:11434/v1" }), 1);
+		assert.equal(resolveParallelConcurrency("custom-openai", undefined, { baseUrl: "http://[::1]:8000/v1" }), 1);
+		assert.equal(resolveParallelConcurrency("custom-openai", undefined, { baseUrl: "http://[::]:8000/v1" }), 1);
+		assert.equal(resolveParallelConcurrency("custom-openai", undefined, { baseUrl: "http://localhost.:11434/v1" }), 1);
+		assert.equal(resolveParallelConcurrency("custom-openai", undefined, { baseUrl: "http://127.0.0.2:8000/v1" }), 1);
+		assert.equal(
+			resolveParallelConcurrency("custom-openai", undefined, { baseUrl: "http://[::ffff:127.0.0.1]:8000/v1" }),
+			1,
+		);
+		assert.equal(resolveParallelConcurrency("custom-openai", undefined, { baseUrl: "https://api.example.com/v1" }), 4);
+		assert.equal(resolveParallelConcurrency("google-vertex", undefined, { taskModels: ["muse/glimmer-1.5"] }), 1);
+		assert.equal(resolveParallelConcurrency("google-vertex", "3", { taskModels: ["muse/glimmer-1.5"] }), 3);
+
+		const multiLineTrunc = truncateModelOutput("line\n".repeat(15_000));
+		assert.match(multiLineTrunc, /^line\n/);
+		assert.match(multiLineTrunc, /\[Output truncated: \d+ bytes omitted\. Full output preserved in tool details\.\]/);
+
+		const singleLineTrunc = truncateModelOutput("a".repeat(60_000));
+		assert.ok(singleLineTrunc.startsWith("a".repeat(1000)), "oversized single line must preserve leading content");
+		assert.match(singleLineTrunc, /\[Output truncated: \d+ bytes omitted\. Full output preserved in tool details\.\]/);
+
+		const emojiSingleLineTrunc = truncateModelOutput("🚀".repeat(15_000));
+		const emojiPrefix = emojiSingleLineTrunc.split("\n\n[Output truncated:")[0]!;
+		assert.ok(emojiPrefix.startsWith("🚀".repeat(100)), "oversized emoji line must preserve leading content");
+		const emojiLastCode = emojiPrefix.charCodeAt(emojiPrefix.length - 1);
+		assert.equal(emojiLastCode >= 0xd800 && emojiLastCode <= 0xdbff, false);
 	});
 
 	it("passes --no-approve, --no-mcp, --no-context-files, -- separator, usage, caps stderr, and settles cleanly on abort", async () => {
@@ -442,6 +525,67 @@ if (taskArg.includes("HANG_GRANDCHILD")) {
 			assert.match(timedOutRes.errorMessage ?? "", /timed out/i);
 			const timeoutGcPid = Number.parseInt(fs.readFileSync(timeoutPidFile, "utf8"), 10);
 			assert.equal(await waitForDead(timeoutGcPid), true, "timed-out grandchild must be SIGKILLed");
+
+			// Stale retryable provider error before abort or timeout must preserve terminal cause and prior context
+			const staleErrPi = path.join(tmp, "fake-pi-stale-err.mjs");
+			fs.writeFileSync(
+				staleErrPi,
+				`
+process.on("SIGTERM", () => process.exit(0));
+process.stdout.write(JSON.stringify({
+  type: "message_end",
+  message: { role: "assistant", stopReason: "error", errorMessage: "429 rate limit", content: [] }
+}) + "\\n");
+setInterval(() => {}, 1000);
+`,
+			);
+			const staleAbortCtrl = new AbortController();
+			const staleAborted = await runSingleAgent(
+				pi,
+				{ contextTrusted: true },
+				resolved,
+				"research",
+				"retry-then-abort",
+				undefined,
+				staleAbortCtrl.signal,
+				(partial) => {
+					if (partial.details?.results[0]?.errorMessage?.includes("429 rate limit")) {
+						staleAbortCtrl.abort();
+					}
+				},
+				makeDetails,
+				{
+					invocation: (args) => ({ command: process.execPath, args: [staleErrPi, ...args] }),
+					postExitGraceMs: 80,
+				},
+			);
+			assert.equal(staleAborted.status, "aborted");
+			assert.equal(formatFailureStatus(staleAborted), "aborted");
+			assert.match(staleAborted.errorMessage ?? "", /aborted/i);
+			assert.match(staleAborted.errorMessage ?? "", /429 rate limit/);
+
+			const staleTimedOut = await runSingleAgent(
+				pi,
+				{ contextTrusted: true },
+				resolved,
+				"research",
+				"retry-then-timeout",
+				undefined,
+				undefined,
+				undefined,
+				makeDetails,
+				{
+					invocation: (args) => ({ command: process.execPath, args: [staleErrPi, ...args] }),
+					timeoutMs: 1500,
+					postExitGraceMs: 80,
+				},
+			);
+			assert.equal(staleTimedOut.status, "failed");
+			assert.equal(staleTimedOut.exitCode, 0);
+			assert.equal(staleTimedOut.timedOut, true);
+			assert.equal(formatFailureStatus(staleTimedOut), "failed");
+			assert.match(staleTimedOut.errorMessage ?? "", /timed out/i);
+			assert.match(staleTimedOut.errorMessage ?? "", /429 rate limit/);
 		} finally {
 			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
@@ -698,6 +842,100 @@ if (taskArg.includes("SWAP_CWD_OUTSIDE")) {
 			assert.equal(parallelRes.isError, true);
 			assert.match(parallelRes.content[0]?.text ?? "", /1\/2 succeeded/);
 
+			// Parallel concurrency wiring caps to 1 for loopback ctx.model.baseUrl and local task agent.model
+			const activeDir = path.join(tmp, "parallel-active");
+			const countsFile = path.join(tmp, "parallel-counts.log");
+			fs.mkdirSync(activeDir, { recursive: true });
+			const overlapPi = path.join(tmp, "fake-pi-overlap.mjs");
+			fs.writeFileSync(
+				overlapPi,
+				`
+import fs from "node:fs";
+import path from "node:path";
+const marker = path.join(${JSON.stringify(activeDir)}, String(process.pid));
+fs.writeFileSync(marker, "1");
+const n = fs.readdirSync(${JSON.stringify(activeDir)}).length;
+fs.appendFileSync(${JSON.stringify(countsFile)}, n + "\\n");
+await new Promise((r) => setTimeout(r, 150));
+fs.rmSync(marker, { force: true });
+process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } }) + "\\n");
+`,
+			);
+			const userAgentsDir = path.join(tmp, "__empty_user_dir__", "agents");
+			fs.mkdirSync(userAgentsDir, { recursive: true });
+			fs.writeFileSync(
+				path.join(userAgentsDir, "local-worker.md"),
+				"---\nname: local-worker\ndescription: local muse model\nmodel: muse/glimmer-1.5\n---\nbody\n",
+			);
+			const concTools = new Map<string, ToolDefinition>();
+			subagentExtension(
+				{
+					on() {},
+					registerTool(tool: ToolDefinition) {
+						concTools.set(tool.name, tool);
+					},
+					appendUsage() {},
+				} as unknown as ExtensionAPI,
+				{ invocation: (args) => ({ command: process.execPath, args: [overlapPi, ...args] }), postExitGraceMs: 80 },
+			);
+			const concSubagent = concTools.get("subagent")!;
+			const maxSeen = () =>
+				Math.max(
+					...fs
+						.readFileSync(countsFile, "utf8")
+						.trim()
+						.split("\n")
+						.map((v) => Number.parseInt(v, 10)),
+				);
+
+			// (a) loopback ctx.model.baseUrl caps parallel concurrency to 1
+			fs.writeFileSync(countsFile, "");
+			await concSubagent.execute(
+				"5a",
+				{
+					tasks: [
+						{ agent: "research", task: "a" },
+						{ agent: "research", task: "b" },
+					],
+				},
+				undefined,
+				undefined,
+				makeCtx(tmp, { model: { provider: "custom-openai", id: "local", baseUrl: "http://127.0.0.1:8000/v1" } }),
+			);
+			assert.equal(maxSeen(), 1, "loopback baseUrl must cap parallel concurrency to 1");
+
+			// (b) remote ctx.model with local agent.model caps parallel concurrency to 1
+			fs.writeFileSync(countsFile, "");
+			await concSubagent.execute(
+				"5b",
+				{
+					tasks: [
+						{ agent: "research", task: "a" },
+						{ agent: "local-worker", task: "b" },
+					],
+				},
+				undefined,
+				undefined,
+				makeCtx(tmp, { model: { provider: "google-vertex", id: "gemini-4-argon" } }),
+			);
+			assert.equal(maxSeen(), 1, "local task agent.model must cap parallel concurrency to 1");
+
+			// (c) remote ctx.model with remote tasks runs concurrently (>1)
+			fs.writeFileSync(countsFile, "");
+			await concSubagent.execute(
+				"5c",
+				{
+					tasks: [
+						{ agent: "research", task: "a" },
+						{ agent: "research", task: "b" },
+					],
+				},
+				undefined,
+				undefined,
+				makeCtx(tmp, { model: { provider: "google-vertex", id: "gemini-4-argon" } }),
+			);
+			assert.equal(maxSeen(), 2, "remote parallel tasks should run concurrently");
+
 			// session_shutdown aborts active detached subagent, tolerates stale pi.appendUsage/onUpdate, and clears approval cache
 			const shutdownPromise = subagent.execute(
 				"6",
@@ -827,5 +1065,148 @@ if (taskArg.includes("SWAP_CWD_OUTSIDE")) {
 		);
 		assert.match((chainFailedRendered as any).text, /\(alt\+o to expand\)/);
 		assert.match((chainFailedRendered as any).text, /late crash stderr/);
+
+		// Collapsed single mode with <= 10 items and > 3 lines must show ellipsis and expand hint
+		const multilineSingle: SingleResult = {
+			...createResult("research", "inspect repo", "completed"),
+			model: "gemini-4-argon",
+			usage: {
+				input: 1200,
+				output: 12000,
+				cacheRead: 2_000_000,
+				cacheWrite: 500,
+				cost: 0.0123,
+				contextTokens: 4000,
+				turns: 2,
+			},
+			messages: [
+				{
+					role: "assistant",
+					content: [
+						{ type: "toolCall", name: "read", arguments: { path: "src/a.ts", offset: 10, limit: 20 } },
+						{ type: "text", text: "line 1\nline 2\nline 3\nline 4\nline 5" },
+					],
+				},
+			],
+		};
+		const collapsedMultiline = renderSubagentResult(
+			{
+				content: [{ type: "text", text: "ok" }],
+				details: { mode: "single", results: [multilineSingle], isError: false },
+			},
+			false,
+			THEME,
+			{ keyHint: (_id, desc) => `alt+o ${desc}` },
+		);
+		assert.match((collapsedMultiline as any).text, /line 1\nline 2\nline 3\n\.\.\./);
+		assert.doesNotMatch((collapsedMultiline as any).text, /line 4/);
+		assert.match((collapsedMultiline as any).text, /\(alt\+o to expand\)/);
+		assert.match((collapsedMultiline as any).text, /2 turns/);
+
+		// Collapsed single error with diagnostics/tool calls must surface expand hint
+		assert.match((rendered as any).text, /\(ctrl\+o to expand\)/);
+
+		// Expanded single mode renders task, tool calls, diagnostics, Markdown output, and usage
+		const expandedSingle = renderSubagentResult(
+			{
+				content: [{ type: "text", text: "ok" }],
+				details: {
+					mode: "single",
+					results: [
+						{
+							...multilineSingle,
+							status: "failed",
+							errorMessage: "boom",
+							terminationSignal: "SIGTERM",
+							stderr: "err line",
+						},
+					],
+					isError: true,
+				},
+			},
+			true,
+			THEME,
+		);
+		const expandedTexts = (expandedSingle as any).children.map((c: any) => c.text ?? "").join("\n");
+		assert.match(expandedTexts, /─── Task ───/);
+		assert.match(expandedTexts, /Error: boom/);
+		assert.match(expandedTexts, /Signal: SIGTERM/);
+		assert.match(expandedTexts, /stderr: err line/);
+		assert.match(expandedTexts, /line 5/);
+		assert.match(expandedTexts, /gemini-4-argon/);
+
+		// Format tool calls across built-in and custom tools
+		assert.match(
+			formatToolCall("read", { path: "a.ts", offset: 2, limit: 5 }, (_c, t) => t),
+			/read a\.ts:2-6/,
+		);
+		assert.equal(
+			formatToolCall("write", { path: "a.ts", content: "1\n2\n3" }, (_c, t) => t),
+			"write a.ts (3 lines)",
+		);
+		assert.equal(
+			formatToolCall("edit", { path: "a.ts" }, (_c, t) => t),
+			"edit a.ts",
+		);
+		assert.equal(
+			formatToolCall("ls", { path: "src" }, (_c, t) => t),
+			"ls src",
+		);
+		assert.equal(
+			formatToolCall("find", { pattern: "*.ts", path: "src" }, (_c, t) => t),
+			"find *.ts in src",
+		);
+		assert.equal(
+			formatToolCall("grep", { pattern: "foo", path: "src" }, (_c, t) => t),
+			"grep /foo/ in src",
+		);
+
+		// Chain and parallel expanded + running/completed/partial-failure views
+		const runningChild = createResult("worker", "run", "running", { step: 2 });
+		const pendingChild = createResult("research", "wait", "pending");
+		const okChild: SingleResult = {
+			...createResult("research", "scan", "completed", { step: 1 }),
+			messages: [{ role: "assistant", content: [{ type: "text", text: "done ok" }] }],
+		};
+		const expandedChain = renderSubagentResult(
+			{
+				content: [{ type: "text", text: "ok" }],
+				details: { mode: "chain", results: [okChild, runningChild], isError: false },
+			},
+			true,
+			THEME,
+		);
+		assert.match((expandedChain as any).children.map((c: any) => c.text ?? "").join("\n"), /Step 1: research/);
+
+		const runningParallel = renderSubagentResult(
+			{
+				content: [{ type: "text", text: "run" }],
+				details: { mode: "parallel", results: [okChild, runningChild, pendingChild], isError: false },
+			},
+			false,
+			THEME,
+		);
+		assert.match((runningParallel as any).text, /1\/3 done, 1 running, 1 pending/);
+		assert.match((runningParallel as any).text, /\(running\.\.\.\)/);
+		assert.match((runningParallel as any).text, /\(pending\.\.\.\)/);
+
+		const expandedParallel = renderSubagentResult(
+			{
+				content: [{ type: "text", text: "ok" }],
+				details: { mode: "parallel", results: [okChild, failedWithPriorCall], isError: true },
+			},
+			true,
+			THEME,
+		);
+		assert.match((expandedParallel as any).children.map((c: any) => c.text ?? "").join("\n"), /parallel 1\/2 tasks/);
+		const collapsedParallel = renderSubagentResult(
+			{
+				content: [{ type: "text", text: "ok" }],
+				details: { mode: "parallel", results: [okChild, failedWithPriorCall], isError: true },
+			},
+			false,
+			THEME,
+		);
+		assert.match((collapsedParallel as any).text, /parallel 1\/2 tasks/);
 	});
 });

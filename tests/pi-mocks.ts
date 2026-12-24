@@ -73,23 +73,50 @@ export function parseFrontmatter(content) {
 	const rawYaml = match[1];
 	const body = match[2] ?? "";
 	const frontmatter = {};
+	const parseScalar = (val) => {
+		if (val === "" || val === "null" || val === "~") return null;
+		if (val === "true") return true;
+		if (val === "false") return false;
+		if (/^-?\\d+(?:\\.\\d+)?$/.test(val)) return Number(val);
+		if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+			return val.slice(1, -1);
+		}
+		return val;
+	};
+	let currentKey = null;
+	let inBlockList = false;
 	for (const line of rawYaml.split(/\\r?\\n/)) {
 		const trimmed = line.trim();
 		if (!trimmed || trimmed.startsWith("#")) continue;
+		const isIndented = /^\\s+/.test(line);
+		if (isIndented && currentKey !== null) {
+			if (trimmed.startsWith("- ")) {
+				if (!Array.isArray(frontmatter[currentKey])) {
+					if (frontmatter[currentKey] !== null) throw new Error("Invalid YAML list item: " + line);
+					frontmatter[currentKey] = [];
+				}
+				frontmatter[currentKey].push(parseScalar(trimmed.slice(2).trim()));
+				inBlockList = true;
+				continue;
+			}
+			if (!inBlockList && typeof frontmatter[currentKey] === "string") {
+				frontmatter[currentKey] += " " + trimmed;
+				continue;
+			}
+			throw new Error("Invalid YAML line: " + line);
+		}
+		inBlockList = false;
 		const colon = trimmed.indexOf(":");
 		if (colon <= 0) throw new Error("Invalid YAML line: " + line);
 		const key = trimmed.slice(0, colon).trim();
 		const val = trimmed.slice(colon + 1).trim();
+		currentKey = key;
 		if (val.startsWith("[")) {
 			if (!val.endsWith("]")) throw new Error("Unclosed YAML array: " + line);
 			const inner = val.slice(1, -1).trim();
-			frontmatter[key] = inner
-				? inner.split(",").map((item) => item.trim().replace(/^["']|["']$/g, ""))
-				: [];
-		} else if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-			frontmatter[key] = val.slice(1, -1);
+			frontmatter[key] = inner ? inner.split(",").map((item) => parseScalar(item.trim())) : [];
 		} else {
-			frontmatter[key] = val;
+			frontmatter[key] = parseScalar(val);
 		}
 	}
 	return { frontmatter, body };
@@ -119,17 +146,8 @@ export function truncateHead(text, opts = {}) {
 		const sep = kept.length > 0 ? 1 : 0;
 		const lineBytes = Buffer.byteLength(line, "utf8");
 		if (bytes + sep + lineBytes > maxBytes) {
-			if (kept.length === 0 && maxBytes > 0) {
-				let lo = 0;
-				let hi = Math.min(line.length, maxBytes);
-				while (lo < hi) {
-					const mid = (lo + hi + 1) >> 1;
-					if (Buffer.byteLength(line.slice(0, mid), "utf8") <= maxBytes) lo = mid;
-					else hi = mid - 1;
-				}
-				const slice = line.slice(0, lo);
-				kept.push(slice);
-				bytes = Buffer.byteLength(slice, "utf8");
+			if (kept.length === 0) {
+				return { content: "", truncated: true, firstLineExceedsLimit: true, totalBytes, outputBytes: 0 };
 			}
 			break;
 		}
@@ -137,7 +155,7 @@ export function truncateHead(text, opts = {}) {
 		bytes += sep + lineBytes;
 	}
 	const content = kept.join("\\n");
-	return { content, truncated: true, totalBytes, outputBytes: Buffer.byteLength(content, "utf8") };
+	return { content, truncated: true, firstLineExceedsLimit: false, totalBytes, outputBytes: Buffer.byteLength(content, "utf8") };
 }
 `,
 };

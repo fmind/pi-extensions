@@ -1,4 +1,4 @@
-// Ambient type declarations for Pi 1.8.0 extension hosts and Node built-ins checked via `tsc --noEmit`.
+// Ambient type declarations for Pi 1.11.0 extension hosts and Node built-ins checked via `tsc --noEmit`.
 
 declare namespace NodeJS {
 	type ProcessEnv = Record<string, string | undefined>;
@@ -272,6 +272,7 @@ declare module "@earendil-works/pi-ai" {
 		id: string;
 		name?: string;
 		api?: T;
+		baseUrl?: string;
 	}
 	export function StringEnum<T extends readonly string[]>(values: T, opts?: Record<string, unknown>): any;
 }
@@ -309,7 +310,13 @@ declare module "@earendil-works/pi-coding-agent" {
 	export function truncateHead(
 		text: string,
 		opts?: { maxLines?: number; maxBytes?: number },
-	): { content: string; truncated: boolean; totalBytes: number; outputBytes: number };
+	): {
+		content: string;
+		truncated: boolean;
+		firstLineExceedsLimit?: boolean;
+		totalBytes: number;
+		outputBytes: number;
+	};
 	export interface ExtensionTheme {
 		fg(color: string, text: string): string;
 		bg(color: string, text: string): string;

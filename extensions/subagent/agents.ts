@@ -6,7 +6,6 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import { validatePathNormalization } from "../shared.ts";
 
 export type AgentScope = "user" | "project" | "both";
 
@@ -43,6 +42,17 @@ const MAX_AGENT_FILES = 64;
 const VALID_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const VALID_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const VALID_TOOL_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+const CTRL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
+const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]+:/;
+
+function validateCwdInput(value: string): string | undefined {
+	if (value.length === 0) return "Blocked subagent cwd: empty path is not allowed";
+	if (CTRL_CHAR_RE.test(value)) return "Blocked subagent cwd: control characters are not allowed";
+	if (value !== value.trim()) return "Blocked subagent cwd: leading or trailing whitespace is not allowed";
+	if (URI_SCHEME_RE.test(value)) return "Blocked subagent cwd: URI scheme paths are not allowed";
+	if (value.startsWith("~")) return "Blocked subagent cwd: tilde paths are not allowed";
+	return undefined;
+}
 
 /**
  * Raw agent frontmatter. Values are `unknown` because `parseFrontmatter` runs a
@@ -82,7 +92,7 @@ function parseToolList(value: unknown): { tools?: string[]; invalid?: boolean } 
 }
 
 function parseModel(value: unknown): { model?: string; invalid?: boolean } {
-	if (value === undefined) return {};
+	if (value === undefined || value === null) return {};
 	if (typeof value !== "string") return { invalid: true };
 	const trimmed = value.trim();
 	if (!trimmed) return {};
@@ -303,10 +313,7 @@ export function resolveAgent(
 		if (typeof cwd !== "string") {
 			return { available: [], cwd: realBase, cwdError: "Subagent cwd must be a string" };
 		}
-		const cwdValidationErr = validatePathNormalization(cwd, "subagent cwd", {
-			rejectEmpty: true,
-			rejectTilde: true,
-		});
+		const cwdValidationErr = validateCwdInput(cwd);
 		if (cwdValidationErr) {
 			return { available: [], cwd: realBase, cwdError: cwdValidationErr };
 		}

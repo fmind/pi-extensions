@@ -172,7 +172,6 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 			const agentScope = rawScope as AgentScope;
 			const currentSessionAbort = sessionAbort;
 			const runSignal = signal ? AbortSignal.any([signal, currentSessionAbort.signal]) : currentSessionAbort.signal;
-			const runOptions: RunAgentOptions = defaultRunOptions;
 			const dispatchDefaults: DispatchDefaults = {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				thinkingLevel: ctx.thinkingLevel,
@@ -276,7 +275,7 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 						runSignal,
 						chainUpdate,
 						makeDetails("chain"),
-						runOptions,
+						defaultRunOptions,
 					);
 					results.push(result);
 					if (isFailedResult(result)) {
@@ -317,7 +316,10 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 						/* ignore disposed UI callback during shutdown */
 					}
 				};
-				const concurrency = resolveParallelConcurrency(ctx.model?.provider);
+				const concurrency = resolveParallelConcurrency(ctx.model?.provider, undefined, {
+					baseUrl: ctx.model?.baseUrl,
+					taskModels: resolvedTasks.map((r) => r.agent?.model),
+				});
 				const results = await mapWithConcurrencyLimit(parallelTasks, concurrency, async (t, index) => {
 					const result = await runSingleAgent(
 						pi,
@@ -334,7 +336,7 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 							}
 						},
 						makeDetails("parallel"),
-						runOptions,
+						defaultRunOptions,
 					);
 					allResults[index] = result;
 					emitParallelUpdate();
@@ -371,7 +373,7 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 				runSignal,
 				onUpdate,
 				makeDetails("single"),
-				runOptions,
+				defaultRunOptions,
 			);
 			const failed = isFailedResult(result);
 			const text = failed

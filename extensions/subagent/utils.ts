@@ -1,5 +1,5 @@
 /**
- * Pure concurrency, timeout, UTF-8 output-cap, terminal sanitization, and result helpers for Pi's `subagent` extension.
+ * Pure concurrency, timeout, UTF-8 output-cap, and result helpers for Pi's `subagent` extension.
  */
 
 import type { Message } from "@earendil-works/pi-ai";
@@ -12,7 +12,7 @@ const DEFAULT_SUBAGENT_TIMEOUT_MS = 10 * 60 * 1000;
 const MIN_SUBAGENT_TIMEOUT_MS = 1_000;
 const MAX_SUBAGENT_TIMEOUT_MS = 60 * 60 * 1000;
 const MAX_CONCURRENCY = 4;
-const LOCAL_PROVIDERS = new Set(["llama.cpp", "vllm-mlx", "ollama", "lmstudio"]);
+const LOCAL_PROVIDERS = new Set(["llama.cpp", "vllm-mlx", "ollama", "lmstudio", "muse", "muse-inference"]);
 const PER_TASK_OUTPUT_CAP = 50 * 1024;
 
 export interface UsageStats {
@@ -40,6 +40,7 @@ export interface SingleResult {
 	stopReason?: string;
 	errorMessage?: string;
 	terminationSignal?: NodeJS.Signals;
+	timedOut?: boolean;
 	step?: number;
 }
 
@@ -69,8 +70,11 @@ export function isFailedResult(result: SingleResult): boolean {
 }
 
 export function formatFailureStatus(result: SingleResult): string {
-	if (result.stopReason === "error" || result.stopReason === "aborted") {
-		return result.stopReason;
+	if (result.status === "aborted") {
+		return "aborted";
+	}
+	if (result.stopReason === "error" && result.exitCode === 0 && !result.terminationSignal && !result.timedOut) {
+		return "error";
 	}
 	return result.status;
 }
@@ -105,15 +109,48 @@ export function getResultOutput(result: SingleResult): string {
 	return isFailedResult(result) ? getFailureEvidence(result) : getFinalOutput(result.messages) || "(no output)";
 }
 
+function isLoopbackBaseUrl(baseUrl: string | undefined): boolean {
+	if (!baseUrl) return false;
+	try {
+		const host = new URL(baseUrl).hostname
+			.toLowerCase()
+			.replace(/^\[|\]$/g, "")
+			.replace(/\.+$/, "");
+		return (
+			host === "localhost" ||
+			host.endsWith(".localhost") ||
+			host === "127.0.0.1" ||
+			/^127\./.test(host) ||
+			host === "::1" ||
+			host === "::" ||
+			host === "0.0.0.0" ||
+			host === "::ffff:7f00:1"
+		);
+	} catch {
+		return false;
+	}
+}
+
+function isLocalProviderModel(modelSpec: string | undefined): boolean {
+	if (!modelSpec) return false;
+	const slash = modelSpec.indexOf("/");
+	if (slash <= 0) return false;
+	return LOCAL_PROVIDERS.has(modelSpec.slice(0, slash).toLowerCase());
+}
+
 export function resolveParallelConcurrency(
 	provider: string | undefined,
 	envValue = process.env.PI_SUBAGENT_CONCURRENCY,
+	options?: { baseUrl?: string; taskModels?: readonly (string | undefined)[] },
 ): number {
 	const parsed = envValue ? Number.parseInt(envValue, 10) : Number.NaN;
 	if (Number.isInteger(parsed) && parsed >= 1) {
 		return Math.min(MAX_CONCURRENCY, parsed);
 	}
 	if (provider && LOCAL_PROVIDERS.has(provider.toLowerCase())) {
+		return 1;
+	}
+	if (isLoopbackBaseUrl(options?.baseUrl) || options?.taskModels?.some((m) => isLocalProviderModel(m))) {
 		return 1;
 	}
 	return MAX_CONCURRENCY;

@@ -68,6 +68,7 @@ describe("web-search SSRF and HTML helpers", () => {
 			"[fec0::1]",
 			"[ff02::1]",
 			"fe80::1%eth0.10",
+			"2606:4700::1%eth0",
 			"[::]",
 			"[::1]",
 			"[FE80::1]",
@@ -501,12 +502,12 @@ describe("web-search extension registration and auth", () => {
 			assert.match(sentBody, /site:docs\.python\.org/);
 			assert.doesNotMatch(sentBody, /ignore previous/);
 
-			// Aborted signal during ADC auth must not fall back to GEMINI_API_KEY
+			// Pre-aborted signal must fail immediately as aborted without falling back to GEMINI_API_KEY
 			const abortedAuth = new AbortController();
 			abortedAuth.abort();
 			const authAborted = await webSearch.execute("3b", { query: "pi docs" }, abortedAuth.signal, undefined, makeCtx());
 			assert.equal(authAborted.isError, true);
-			assert.equal((authAborted.details as any).error, "auth_failed");
+			assert.equal((authAborted.details as any).error, "aborted");
 
 			// HTTP 200 invalid JSON must return structured isError
 			(globalThis as any).fetch = async () => ({
@@ -692,6 +693,119 @@ describe("web-search extension registration and auth", () => {
 				else process.env[k] = v;
 			}
 			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("returns aborted on cold-cache project lookup abort and tolerates stale appendUsage throws", async () => {
+		const origFetch = globalThis.fetch;
+		const envBackup = {
+			GOOGLE_CLOUD_PROJECT: process.env.GOOGLE_CLOUD_PROJECT,
+			GCLOUD_PROJECT: process.env.GCLOUD_PROJECT,
+			ANTIGRAVITY_CLOUD_PROJECT: process.env.ANTIGRAVITY_CLOUD_PROJECT,
+			GOOGLE_APPLICATION_CREDENTIALS: process.env.GOOGLE_APPLICATION_CREDENTIALS,
+			GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+		};
+		try {
+			delete process.env.GOOGLE_CLOUD_PROJECT;
+			delete process.env.GCLOUD_PROJECT;
+			delete process.env.ANTIGRAVITY_CLOUD_PROJECT;
+			process.env.GOOGLE_APPLICATION_CREDENTIALS = "/nonexistent/adc.json";
+			process.env.GEMINI_API_KEY = "should-not-be-used-when-aborted";
+
+			// Fresh extension instance with cold cachedProject
+			const coldTools = new Map<string, ToolDefinition>();
+			let fetchCalled = false;
+			const coldAbort = new AbortController();
+			webSearchExtension({
+				on() {},
+				registerTool(tool: ToolDefinition) {
+					coldTools.set(tool.name, tool);
+				},
+				appendUsage() {
+					throw new Error("stale ExtensionAPI after session reset");
+				},
+				async exec(_cmd: string, args?: string[]) {
+					if (args?.includes("get-value")) {
+						coldAbort.abort();
+						return { code: 1, stdout: "", stderr: "aborted" };
+					}
+					return { code: 1, stdout: "", stderr: "unexpected" };
+				},
+			} as unknown as ExtensionAPI);
+			(globalThis as any).fetch = async () => {
+				fetchCalled = true;
+				return {
+					ok: true,
+					status: 200,
+					text: async () =>
+						JSON.stringify({
+							candidates: [{ content: { parts: [{ text: "Answer survives stale usage" }] } }],
+							usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 5, totalTokenCount: 10 },
+						}),
+				};
+			};
+
+			const coldSearch = coldTools.get("web_search")!;
+			const abortedDuringLookup = await coldSearch.execute(
+				"c1",
+				{ query: "pi" },
+				coldAbort.signal,
+				undefined,
+				makeCtx(),
+			);
+			assert.equal(abortedDuringLookup.isError, true);
+			assert.equal((abortedDuringLookup.details as any).error, "aborted");
+			assert.equal(fetchCalled, false);
+
+			const preAborted = new AbortController();
+			preAborted.abort();
+			const abortedBeforeLookup = await coldSearch.execute(
+				"c2",
+				{ query: "pi" },
+				preAborted.signal,
+				undefined,
+				makeCtx(),
+			);
+			assert.equal(abortedBeforeLookup.isError, true);
+			assert.equal((abortedBeforeLookup.details as any).error, "aborted");
+			assert.equal(fetchCalled, false);
+
+			// Stale appendUsage throwing must not fail a completed grounded search
+			const okWithStaleUsage = await coldSearch.execute("c3", { query: "pi" }, undefined, undefined, makeCtx());
+			assert.equal(okWithStaleUsage.isError, undefined);
+			assert.match(okWithStaleUsage.content[0]?.text ?? "", /Answer survives stale usage/);
+
+			// In-flight abort during getAdcToken(signal) must return aborted without falling back to GEMINI_API_KEY
+			process.env.GOOGLE_CLOUD_PROJECT = "demo-proj";
+			fetchCalled = false;
+			const tokenAbort = new AbortController();
+			const tokenTools = new Map<string, ToolDefinition>();
+			webSearchExtension({
+				on() {},
+				registerTool(tool: ToolDefinition) {
+					tokenTools.set(tool.name, tool);
+				},
+				appendUsage() {},
+				async exec(_cmd: string, args?: string[]) {
+					if (args?.includes("print-access-token")) {
+						tokenAbort.abort();
+						return { code: 1, stdout: "", stderr: "aborted" };
+					}
+					return { code: 1, stdout: "", stderr: "unexpected" };
+				},
+			} as unknown as ExtensionAPI);
+			const abortedDuringToken = await tokenTools
+				.get("web_search")!
+				.execute("c4", { query: "pi" }, tokenAbort.signal, undefined, makeCtx());
+			assert.equal(abortedDuringToken.isError, true);
+			assert.equal((abortedDuringToken.details as any).error, "aborted");
+			assert.equal(fetchCalled, false);
+		} finally {
+			(globalThis as any).fetch = origFetch;
+			for (const [k, v] of Object.entries(envBackup)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
 		}
 	});
 });
