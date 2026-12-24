@@ -1,8 +1,29 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="pi-extensions: Zero-dependency TypeScript extensions for Pi" width="760">
+</p>
+
 # pi-extensions
 
-Personal, zero-dependency TypeScript extensions for the [Pi coding agent](https://github.com/earendil-works/pi).
+[![CI](https://github.com/fmind/pi-extensions/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fmind/pi-extensions/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-174EA6)](LICENSE)
 
-## Included Extensions
+Personal, **zero-dependency** TypeScript extensions for the [Pi coding agent](https://github.com/earendil-works/pi).
+
+```mermaid
+mindmap
+  root((pi-extensions))
+    notify
+      OSC 777/99 alerts
+      Zellij aware
+    subagent
+      Isolated workers
+      Workspace confined
+    web-search
+      Vertex AI ADC
+      Gemini API
+      SSRF-pinned fetch
+```
+
+## Features
 
 - **`extensions/notify.ts`**: Emits sanitized OSC 777/99 terminal alerts in TUI mode outside Zellij.
 - **`extensions/subagent/`**: Spawns isolated `pi --mode json -p --no-session --no-approve --exclude-tools subagent` workers confined to the current workspace.
@@ -20,18 +41,34 @@ Pin a full commit SHA in `~/.pi/agent/settings.json`:
 }
 ```
 
+## Usage
+
+After adding the pinned entry to `~/.pi/agent/settings.json`, restart `pi` to load the three extensions automatically.
+
+| Environment variable         | Default            | Purpose                                                                   |
+| :--------------------------- | :----------------- | :------------------------------------------------------------------------ |
+| `PI_WEB_SEARCH_MODEL`        | `gemini-3.8-flash` | Override the Gemini model used by `web_search`                            |
+| `GOOGLE_CLOUD_PROJECT`       | ADC or `gcloud`    | GCP project for Vertex AI `web_search`                                    |
+| `GOOGLE_CLOUD_LOCATION`      | `global`           | Vertex AI location for `web_search`                                       |
+| `GOOGLE_CLOUD_QUOTA_PROJECT` | ADC quota project  | Optional `x-goog-user-project` billing header for Vertex AI               |
+| `GEMINI_API_KEY`             | unset              | Fallback Gemini Developer API key when Vertex AI ADC is unavailable       |
+| `PI_SUBAGENT_CONCURRENCY`    | `4` (`1` local)    | Cap parallel subagent workers (local providers and loopback URLs use `1`) |
+| `PI_SUBAGENT_TIMEOUT_MS`     | `600000`           | Per-subagent timeout in milliseconds (`1000` to `3600000`)                |
+
 ## Development
 
-Install pinned tools and Git hooks, then run the full local gate (lint, type-check, formatting, workflow audit, leak scan, and native Node tests):
+| Task                               | Purpose                                                                          |
+| :--------------------------------- | :------------------------------------------------------------------------------- |
+| `mise install && mise run install` | Install pinned tools and Git hooks                                               |
+| `mise run format`                  | Format all sources and configs                                                   |
+| `mise run test`                    | Run native Node tests with coverage floors                                       |
+| `mise run all`                     | Lint, type-check, format-check, link-check, audit workflows, leak scan, and test |
+| `mise run upgrade`                 | Upgrade pinned mise tools, GitHub Actions SHAs, and dprint plugins               |
 
-```bash
-mise install
-mise run install
-mise run all
-```
+## Security
 
-Run formatting or tests individually with `mise run format` and `mise run test`.
+Report vulnerabilities via the [security policy](https://github.com/fmind/pi-extensions/security/policy).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) © Médéric Hurier (Fmind)

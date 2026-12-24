@@ -6,35 +6,28 @@ min_version = "2026.12.12"
 [settings]
 lockfile = true
 lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
+locked_require_checksum = true
 minimum_release_age = "2d"
+task.quiet = true
+task.run_auto_install = false
 
 [tool_config]
 locked = true
-
-[settings.task]
-run_auto_install = false
-quiet = true
 
 [task_config]
 dir = "{{config_root}}"
 
 [tools]
+arbitre = "3.1.0"
 betterleaks = "2.0.3"
-biome = "2.6.10"
-dprint = "0.66.1"
-arbitre = "3.0.0"
-lefthook = "2.3.1"
+biome = "2.6.11"
+dprint = "0.67.1"
+lefthook = "2.3.3"
+lychee = "0.24.2"
 node = "26.15.1"
+pi = "1.11.0"
 # Used implicitly by arbitre (check:actions) to lint workflow run: scripts.
 shellcheck = "0.12.0"
-
-[tools."github:earendil-works/pi"]
-version = "1.8.0"
-
-[tools."github:earendil-works/pi".platforms]
-linux-arm64 = { asset_pattern = "pi-linux-arm64.tar.gz" }
-linux-x64 = { asset_pattern = "pi-linux-x64.tar.gz" }
-macos-arm64 = { asset_pattern = "pi-darwin-arm64.tar.gz" }
 
 [tools."github:microsoft/typescript-go"]
 bin_path = "package/lib"
@@ -46,24 +39,16 @@ linux-x64 = { asset_pattern = "typescript-linux-x64.tgz" }
 macos-arm64 = { asset_pattern = "typescript-darwin-arm64.tgz" }
 
 [tasks.all]
-description = "Run all static checks and tests"
-depends = ["check", "test"]
+description = "Run all static checks and tests sequentially"
+run = [{ task = "check" }, { task = "test" }]
 
 [tasks.check]
-description = "Run all static checks in parallel"
-depends = ["check:local"]
-
-[tasks."check:local"]
-description = "Run offline static checks in parallel"
-depends = ["check:actions", "check:format", "check:leaks", "check:tasks", "check:ts"]
+description = "Run all offline static checks in parallel"
+depends = ["check:actions", "check:format", "check:leaks", "check:links", "check:tasks", "check:ts"]
 
 [tasks."check:actions"]
 description = "Lint GitHub Actions workflows and Dependabot config offline (arbitre + shellcheck)"
 run = "arbitre --strict-exit"
-
-[tasks."check:actions:online"]
-description = "Audit GitHub Actions workflows online (needs GH_TOKEN; weekly in security.yml)"
-run = "arbitre --online=strict --strict-exit"
 
 [tasks."check:format"]
 description = "Check config and Markdown formatting (dprint)"
@@ -71,18 +56,15 @@ run = "dprint check"
 
 [tasks."check:leaks"]
 description = "Scan working-tree files, including untracked files, for leaked secrets"
+output = "summary"
 run = [
   "betterleaks config check --config .betterleaks.toml",
   "betterleaks fs . --config .betterleaks.toml --redact=100 --no-banner",
 ]
 
-[tasks."check:leaks:staged"]
-description = "Scan staged Git changes for leaked secrets"
-run = "bash -euo pipefail -c 'git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ | betterleaks stdin --git-diff --config .betterleaks.toml --redact=100 --no-banner'"
-
-[tasks."check:leaks:full"]
-description = "Scan the complete Git history (weekly in security.yml; needs a full clone)"
-run = "betterleaks git --config .betterleaks.toml --redact=100 --no-banner"
+[tasks."check:links"]
+description = "Verify local Markdown links and fragments offline (lychee)"
+run = "lychee --offline --include-fragments --no-progress --extensions md ."
 
 [tasks."check:tasks"]
 description = "Validate repository task, lockfile, and Git hook definitions"
@@ -113,7 +95,23 @@ run = "biome check --write extensions tests"
 description = "Install repository Git hooks"
 run = "lefthook install"
 
+[tasks.secure]
+description = "Audit workflows and documentation links online (weekly in security.yml)"
+output = "summary"
+run = [
+  "arbitre --online=strict --strict-exit",
+  "lychee --include-fragments --no-progress --max-concurrency 4 --retry-wait-time 5 --timeout 20 --max-retries 5 --extensions md .",
+]
+
 [tasks.test]
-description = "Run the native Node TypeScript test suite"
-wait_for = ["check:leaks"]
-run = "node --test --import ./tests/pi-mocks.ts tests/*.test.ts"
+description = "Run the native Node TypeScript test suite with coverage floors"
+run = "node --test --experimental-test-coverage --test-coverage-exclude='tests/**' --test-coverage-lines=80 --test-coverage-branches=70 --import ./tests/pi-mocks.ts tests/*.test.ts"
+
+[tasks.upgrade]
+description = "Upgrade pinned mise tools, GitHub Actions SHAs, and dprint plugins"
+run = [
+  "mise upgrade --bump --pin --no-global --no-prune",
+  "mise lock",
+  "arbitre update --apply",
+  "dprint config update --minimum-dependency-age P2D --yes",
+]

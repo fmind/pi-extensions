@@ -7,26 +7,19 @@ output: [summary, failure, execution_out]
 pre-commit:
   jobs:
     - name: format docs and config
-      glob: "**/*.{json,md,toml,yaml,yml}"
-      run: dprint fmt --allow-no-files {staged_files}
+      glob: "**/*.{json,jsonc,md,toml,yaml,yml}"
+      run: dprint fmt --allow-no-files -- {staged_files}
       stage_fixed: true
     - name: format TypeScript
       glob: "**/*.ts"
-      run: biome check --write --no-errors-on-unmatched {staged_files}
+      run: biome check --write --no-errors-on-unmatched -- {staged_files}
       stage_fixed: true
-    - name: safety checks
-      group:
-        parallel: true
-        jobs:
-          - name: check leaks (staged)
-            run: mise run check:leaks:staged
-          - name: check TypeScript
-            glob: "{extensions/**/*.ts,tests/**/*.ts,biome.json,tsconfig.json}"
-            run: mise run check:ts
+    - name: check leaks (staged)
+      run: betterleaks fs --config .betterleaks.toml -l warn --redact=100 --no-banner -- {staged_files}
 
 pre-push:
   jobs:
     - name: static checks
-      run: mise run check:local
+      run: mise run check
     - name: test
       run: mise run test

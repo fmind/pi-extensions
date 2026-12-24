@@ -19,4 +19,4 @@
 
 - **`extensions/`**: Pi extension entry points (`notify.ts`, `subagent/`, `web-search/`).
 - **`tests/`**: Native Node TypeScript tests, mock loader (`tests/pi-mocks.ts`), and ambient Pi host types (`tests/pi-env.d.ts`).
-- **Docs & policy**: [README.md](README.md) owns setup and usage; `mise.toml` owns pinned tools and tasks; community and security defaults inherit from `fmind/.github`.
+- **Docs & policy**: [README.md](README.md) owns setup and usage, `mise.toml` owns pinned tools and tasks, and community and security defaults inherit from `fmind/.github`.
