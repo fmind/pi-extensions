@@ -20,8 +20,8 @@ dir = "{{config_root}}"
 [tools]
 arbitre = "3.1.0"
 betterleaks = "2.0.3"
-biome = "2.6.11"
-dprint = "0.67.1"
+biome = "2.6.12"
+dprint = "0.67.2"
 lefthook = "2.3.3"
 lychee = "0.24.2"
 node = "26.15.1"
@@ -69,7 +69,6 @@ run = "lychee --offline --include-fragments --no-progress --extensions md ."
 [tasks."check:tasks"]
 description = "Validate repository task, lockfile, and Git hook definitions"
 output = "summary"
-env = { MISE_LOCKED_SCOPES = "project" }
 run = ["mise tasks validate", "mise lock --check", "lefthook validate"]
 
 [tasks."check:ts"]
