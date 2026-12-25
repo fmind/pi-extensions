@@ -26,6 +26,8 @@ import {
 } from "./utils.ts";
 
 const COLLAPSED_ITEM_COUNT = 10;
+const COLLAPSED_MULTI_ITEM_COUNT = 5;
+const MAX_COLLAPSED_ERROR_CHARS = 120;
 
 type DisplayItem = { type: "text"; text: string } | { type: "toolCall"; name: string; args: Record<string, any> };
 type RenderTheme = Pick<ExtensionTheme, "fg" | "bold">;
@@ -44,6 +46,15 @@ function asString(value: unknown, fallback = ""): string {
 
 function safeLine(value: unknown, fallback = ""): string {
 	return sanitizeTerminalText(asString(value), true) || fallback;
+}
+
+function formatCollapsedError(summary: string): { preview: string; clipped: boolean } {
+	const clean = sanitizeTerminalText(summary);
+	const firstLine = clean.split("\n")[0]?.trim() ?? "";
+	const clipped = clean.includes("\n") || firstLine.length > MAX_COLLAPSED_ERROR_CHARS;
+	const preview =
+		firstLine.length > MAX_COLLAPSED_ERROR_CHARS ? `${firstLine.slice(0, MAX_COLLAPSED_ERROR_CHARS)}...` : firstLine;
+	return { preview: preview || "(no output)", clipped };
 }
 
 function formatTokens(count: number): string {
@@ -105,7 +116,8 @@ export function formatToolCall(
 		case "write": {
 			const target = shortenPath(safeArgs.file_path ?? safeArgs.path);
 			const content = asString(safeArgs.content);
-			const lines = content ? content.split("\n").length : 0;
+			const lines =
+				typeof safeArgs.lineCount === "number" ? safeArgs.lineCount : content ? content.split("\n").length : 0;
 			let text = themeFg("muted", "write ") + themeFg("accent", target);
 			if (lines > 1) text += themeFg("dim", ` (${lines} lines)`);
 			return text;
@@ -128,10 +140,14 @@ export function formatToolCall(
 			);
 		default: {
 			let argsStr = "";
-			try {
-				argsStr = sanitizeTerminalText(JSON.stringify(safeArgs) ?? "", true);
-			} catch {
-				argsStr = "{...}";
+			if (typeof safeArgs._truncated === "string") {
+				argsStr = sanitizeTerminalText(safeArgs._truncated, true);
+			} else {
+				try {
+					argsStr = sanitizeTerminalText(JSON.stringify(safeArgs) ?? "", true);
+				} catch {
+					argsStr = "{...}";
+				}
 			}
 			const preview = argsStr.length > 50 ? `${argsStr.slice(0, 50)}...` : argsStr;
 			return themeFg("accent", sanitizeTerminalText(toolName, true)) + themeFg("dim", ` ${preview}`);
@@ -172,20 +188,21 @@ function resultIcon(child: SingleResult, theme: RenderTheme): string {
 	return theme.fg("success", "✓");
 }
 
-function renderFallback(result: AgentToolResult<any>): Text {
+function renderFallback(result: AgentToolResult<any>, theme: RenderTheme): Text {
 	const first = result.content[0];
 	const text = first?.type === "text" && typeof first.text === "string" ? sanitizeTerminalText(first.text) : "";
-	return new Text(text || "(no output)", 0, 0);
+	const body = text || "(no output)";
+	return new Text(result.isError ? theme.fg("error", body) : body, 0, 0);
 }
 
 function renderDisplayItems(
 	items: DisplayItem[],
 	expanded: boolean,
 	theme: RenderTheme,
-	limit?: number,
+	limit: number,
 ): { text: string; clipped: boolean } {
-	const toShow = limit ? items.slice(-limit) : items;
-	const skipped = limit && items.length > limit ? items.length - limit : 0;
+	const toShow = items.slice(-limit);
+	const skipped = items.length > limit ? items.length - limit : 0;
 	let clipped = skipped > 0;
 	let text = skipped > 0 ? theme.fg("muted", `... ${skipped} earlier items\n`) : "";
 	for (const item of toShow) {
@@ -274,13 +291,13 @@ function renderCollapsedMulti(
 		const failed = isFailedResult(r);
 		text += `\n\n${heading(r)}`;
 		if (displayItems.length > 0) {
-			text += `\n${renderDisplayItems(displayItems, options.expanded, theme, 5).text}`;
-			if (failed) text += `\n${theme.fg("error", sanitizeTerminalText(getFailureSummary(r)))}`;
+			text += `\n${renderDisplayItems(displayItems, options.expanded, theme, COLLAPSED_MULTI_ITEM_COUNT).text}`;
+			if (failed) text += `\n${theme.fg("error", formatCollapsedError(getFailureSummary(r)).preview)}`;
 		} else {
 			let summary = "(no output)";
 			if (r.status === "pending") summary = "(pending...)";
 			else if (r.status === "running") summary = "(running...)";
-			else if (failed) summary = sanitizeTerminalText(getFailureSummary(r));
+			else if (failed) summary = formatCollapsedError(getFailureSummary(r)).preview;
 			text += `\n${theme.fg(failed ? "error" : "muted", summary)}`;
 		}
 	}
@@ -337,7 +354,7 @@ export function renderSubagentResult(
 	context?: ToolRenderContext,
 ): Text | Container {
 	const details = result.details as SubagentDetails | undefined;
-	if (!details || details.results.length === 0) return renderFallback(result);
+	if (!details || details.results.length === 0) return renderFallback(result, theme);
 
 	const expandHint = formatExpandHint(context);
 
@@ -382,10 +399,14 @@ export function renderSubagentResult(
 		let text = header;
 		let showExpandHint = false;
 		if (isError) {
-			text += `\n${theme.fg("error", sanitizeTerminalText(getFailureSummary(r)))}`;
-			showExpandHint = displayItems.length > 0 || Boolean(r.stderr.trim() || r.errorMessage || r.terminationSignal);
+			const { preview, clipped } = formatCollapsedError(getFailureSummary(r));
+			text += `\n${theme.fg("error", preview)}`;
+			showExpandHint =
+				clipped || displayItems.length > 0 || Boolean(r.stderr.trim() || r.errorMessage || r.terminationSignal);
 		} else if (displayItems.length === 0) {
-			text += `\n${theme.fg("muted", "(no output)")}`;
+			const placeholder =
+				r.status === "pending" ? "(pending...)" : r.status === "running" ? "(running...)" : "(no output)";
+			text += `\n${theme.fg("muted", placeholder)}`;
 		} else {
 			const rendered = renderDisplayItems(displayItems, false, theme, COLLAPSED_ITEM_COUNT);
 			text += `\n${rendered.text}`;
@@ -425,6 +446,7 @@ export function renderSubagentResult(
 		const isRunning = running > 0 || pending > 0;
 		let icon = theme.fg("success", "✓");
 		if (isRunning) icon = theme.fg("warning", "⏳");
+		else if (successCount === 0 && failCount > 0) icon = theme.fg("error", "✗");
 		else if (failCount > 0) icon = theme.fg("warning", "◐");
 		const status = isRunning
 			? `${successCount + failCount}/${details.results.length} done, ${running} running, ${pending} pending`
@@ -443,5 +465,5 @@ export function renderSubagentResult(
 		);
 	}
 
-	return renderFallback(result);
+	return renderFallback(result, theme);
 }

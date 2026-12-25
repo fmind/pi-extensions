@@ -6,32 +6,22 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import {
-	DEFAULT_MAX_BYTES,
-	DEFAULT_MAX_LINES,
-	type ExtensionAPI,
-	getAgentDir,
-	type JsonAgentSessionEvent,
-	truncateHead,
-} from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, getAgentDir, type JsonAgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { type ResolvedAgent, revalidateWorkspaceCwd } from "./agents.ts";
 import {
-	type ChildStatus,
-	getFinalOutput,
+	compactAssistantMessage,
+	createResult,
 	MAX_STDERR_BYTES,
+	MAX_STORED_MESSAGES,
 	resolveSubagentTimeoutMs,
 	type SingleResult,
-	type SubagentDetails,
 	truncateUtf8Bytes,
 } from "./utils.ts";
 
-const TRUNCATION_NOTICE_RESERVE = 256;
 const POST_EXIT_CLOSE_GRACE_MS = 250;
 const STDERR_TRUNCATED_SUFFIX = "\n[stderr truncated]";
-
-export type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
 
 export interface DispatchDefaults {
 	model?: string;
@@ -42,7 +32,21 @@ export interface DispatchDefaults {
 export interface RunAgentOptions {
 	timeoutMs?: number;
 	postExitGraceMs?: number;
+	postExitMaxDrainMs?: number;
+	registerCleanup?: (reap: () => void) => () => void;
 	invocation?: (args: string[]) => { command: string; args: string[] };
+}
+
+export interface RunSingleAgentParams {
+	pi: ExtensionAPI;
+	dispatchDefaults: DispatchDefaults;
+	resolvedAgent: ResolvedAgent;
+	agentName: string;
+	task: string;
+	step?: number;
+	signal?: AbortSignal;
+	onProgress?: (result: SingleResult) => void;
+	options?: RunAgentOptions;
 }
 
 interface ProcessOutcome {
@@ -57,23 +61,6 @@ function unrefTimer(timer: unknown): void {
 
 function formatTerminalError(cause: string, prior?: string): string {
 	return prior && prior !== cause ? `${cause} (last error: ${prior})` : cause;
-}
-
-export function truncateModelOutput(output: string): string {
-	const initial = truncateHead(output);
-	if (!initial.truncated) return output;
-	const maxBodyBytes = DEFAULT_MAX_BYTES - TRUNCATION_NOTICE_RESERVE;
-	const body = truncateHead(output, {
-		maxLines: DEFAULT_MAX_LINES - 2,
-		maxBytes: maxBodyBytes,
-	});
-	if (body.content) {
-		const notice = `[Output truncated: ${initial.totalBytes - body.outputBytes} bytes omitted. Full output preserved in tool details.]`;
-		return `${body.content}\n\n${notice}`;
-	}
-	const { text, omitted } = truncateUtf8Bytes(output, maxBodyBytes);
-	const notice = `[Output truncated: ${omitted} bytes omitted. Full output preserved in tool details.]`;
-	return text ? `${text}\n\n${notice}` : notice;
 }
 
 async function writePromptToTempFile(agentName: string, prompt: string): Promise<{ dir: string; filePath: string }> {
@@ -107,27 +94,6 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	return /^(node|bun)(\.exe)?$/.test(execName) ? { command: "pi", args } : { command: process.execPath, args };
 }
 
-export function createResult(
-	agent: string,
-	task: string,
-	status: ChildStatus,
-	options: { agentSource?: "user" | "project" | "unknown"; model?: string; step?: number; errorMessage?: string } = {},
-): SingleResult {
-	return {
-		agent,
-		agentSource: options.agentSource ?? "unknown",
-		task,
-		status,
-		exitCode: null,
-		messages: [],
-		stderr: "",
-		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
-		model: options.model,
-		errorMessage: options.errorMessage,
-		step: options.step,
-	};
-}
-
 export function applyJsonSessionLine(
 	line: string,
 	currentResult: SingleResult,
@@ -149,7 +115,11 @@ export function applyJsonSessionLine(
 	const message = (
 		!Array.isArray(eventMessage.content) ? { ...eventMessage, content: [] } : eventMessage
 	) as AssistantMessage;
-	currentResult.messages.push(message);
+	const compacted = compactAssistantMessage(message, currentResult.messages);
+	currentResult.messages.push(compacted);
+	if (currentResult.messages.length > MAX_STORED_MESSAGES) {
+		currentResult.messages.splice(0, currentResult.messages.length - MAX_STORED_MESSAGES);
+	}
 	currentResult.usage.turns++;
 	if (message.usage) {
 		currentResult.usage.input += message.usage.input ?? 0;
@@ -178,18 +148,17 @@ export function applyJsonSessionLine(
 	return true;
 }
 
-export async function runSingleAgent(
-	pi: ExtensionAPI,
-	dispatchDefaults: DispatchDefaults,
-	resolvedAgent: ResolvedAgent,
-	agentName: string,
-	task: string,
-	step: number | undefined,
-	signal: AbortSignal | undefined,
-	onUpdate: OnUpdateCallback | undefined,
-	makeDetails: (results: SingleResult[]) => SubagentDetails,
-	options: RunAgentOptions = {},
-): Promise<SingleResult> {
+export async function runSingleAgent({
+	pi,
+	dispatchDefaults,
+	resolvedAgent,
+	agentName,
+	task,
+	step,
+	signal,
+	onProgress,
+	options = {},
+}: RunSingleAgentParams): Promise<SingleResult> {
 	if (signal?.aborted) {
 		return createResult(agentName, task, "aborted", { step, errorMessage: "Subagent was aborted before starting" });
 	}
@@ -234,10 +203,7 @@ export async function runSingleAgent(
 	const currentResult = createResult(agentName, task, "running", { agentSource: agent.source, model, step });
 	const emitUpdate = () => {
 		try {
-			onUpdate?.({
-				content: [{ type: "text", text: getFinalOutput(currentResult.messages) || "(running...)" }],
-				details: makeDetails([currentResult]),
-			});
+			onProgress?.(currentResult);
 		} catch {
 			/* ignore disposed UI callback during shutdown */
 		}
@@ -245,12 +211,20 @@ export async function runSingleAgent(
 
 	const timeoutMs = options.timeoutMs ?? resolveSubagentTimeoutMs();
 	const postExitGraceMs = options.postExitGraceMs ?? POST_EXIT_CLOSE_GRACE_MS;
+	const postExitMaxDrainMs = options.postExitMaxDrainMs ?? Math.max(postExitGraceMs * 8, 2_000);
 
 	try {
 		if (agent.systemPrompt.trim()) {
-			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
-			tmpPromptDir = tmp.dir;
-			args.push("--append-system-prompt", tmp.filePath);
+			try {
+				const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
+				tmpPromptDir = tmp.dir;
+				args.push("--append-system-prompt", tmp.filePath);
+			} catch (error) {
+				const msg = error instanceof Error ? error.message : String(error);
+				currentResult.status = "failed";
+				currentResult.errorMessage = `Failed to write subagent prompt file: ${msg}`;
+				return currentResult;
+			}
 		}
 		if (signal?.aborted) {
 			currentResult.status = "aborted";
@@ -272,12 +246,17 @@ export async function runSingleAgent(
 		let stderrTruncated = false;
 
 		const outcome = await new Promise<ProcessOutcome>((resolve) => {
-			const invocation = (options.invocation ?? getPiInvocation)(args);
 			const useProcessGroup = process.platform !== "win32";
 			let settled = false;
 			let closed = false;
+			let exited = false;
+			let exitCode: number | null = null;
+			let exitSignal: NodeJS.Signals | null = null;
+			let postExitStartedAt = 0;
 			let killTimer: ReturnType<typeof setTimeout> | undefined;
 			let postExitTimer: ReturnType<typeof setTimeout> | undefined;
+			let maxDrainTimer: ReturnType<typeof setTimeout> | undefined;
+			let unregisterCleanup: (() => void) | undefined;
 			let buffer = "";
 			let proc: ReturnType<typeof spawn>;
 
@@ -293,8 +272,8 @@ export async function runSingleAgent(
 				return proc.kill(sig);
 			};
 
-			const killProcessGroupIfTerminated = () => {
-				if ((wasAborted || wasTimedOut) && useProcessGroup && typeof proc.pid === "number" && proc.pid > 0) {
+			const reapProcessGroup = () => {
+				if (useProcessGroup && typeof proc.pid === "number" && proc.pid > 0) {
 					try {
 						process.kill(-proc.pid, "SIGKILL");
 					} catch {
@@ -310,12 +289,15 @@ export async function runSingleAgent(
 				clearTimeout(timeoutTimer);
 				if (killTimer) clearTimeout(killTimer);
 				if (postExitTimer) clearTimeout(postExitTimer);
+				if (maxDrainTimer) clearTimeout(maxDrainTimer);
 				if (signal) signal.removeEventListener("abort", abortProcess);
+				unregisterCleanup?.();
+				unregisterCleanup = undefined;
 				resolve(result);
 			};
 
 			const terminateProcess = (reason: "abort" | "timeout") => {
-				if (closed) return;
+				if (closed || (reason === "timeout" && exited)) return;
 				if (!killTree("SIGTERM")) return;
 				if (reason === "abort") wasAborted = true;
 				else wasTimedOut = true;
@@ -327,11 +309,34 @@ export async function runSingleAgent(
 				}
 			};
 
+			const finalizePostExit = () => {
+				if (settled) return;
+				flushBuffer();
+				finish({ code: exitCode, signal: exitSignal });
+				proc.stdout?.destroy?.();
+				proc.stderr?.destroy?.();
+				reapProcessGroup();
+			};
+
+			const schedulePostExit = () => {
+				if (!exited || settled) return;
+				const remainingDrain = Math.max(0, postExitMaxDrainMs - (performance.now() - postExitStartedAt));
+				if (remainingDrain === 0) {
+					if (postExitTimer) clearTimeout(postExitTimer);
+					finalizePostExit();
+					return;
+				}
+				if (postExitTimer) clearTimeout(postExitTimer);
+				postExitTimer = setTimeout(finalizePostExit, Math.min(postExitGraceMs, remainingDrain));
+				unrefTimer(postExitTimer);
+			};
+
 			const abortProcess = () => terminateProcess("abort");
 			const timeoutTimer = setTimeout(() => terminateProcess("timeout"), timeoutMs);
 			unrefTimer(timeoutTimer);
 
 			try {
+				const invocation = (options.invocation ?? getPiInvocation)(args);
 				proc = spawn(invocation.command, invocation.args, {
 					cwd: resolvedAgent.cwd,
 					detached: useProcessGroup,
@@ -342,6 +347,9 @@ export async function runSingleAgent(
 				finish({ code: null, signal: null, spawnError: error instanceof Error ? error : new Error(String(error)) });
 				return;
 			}
+			unregisterCleanup = options.registerCleanup?.(() => {
+				killTree("SIGKILL");
+			});
 
 			const flushBuffer = () => {
 				if (!buffer) return;
@@ -355,46 +363,50 @@ export async function runSingleAgent(
 			proc.stdout?.on("data", (data: string) => {
 				if (settled) return;
 				const lines = data.split("\n");
-				lines[0] = buffer + lines[0];
+				lines[0] = buffer + (lines[0] ?? "");
 				buffer = lines.pop() || "";
 				for (const line of lines) {
 					if (applyJsonSessionLine(line, currentResult, pi, agentName)) emitUpdate();
 				}
+				if (exited) schedulePostExit();
 			});
 			proc.stderr?.on("data", (data: string) => {
-				if (settled || stderrTruncated) return;
-				const remaining = MAX_STDERR_BYTES - stderrBytes;
-				const chunkBytes = Buffer.byteLength(data, "utf8");
-				if (chunkBytes > remaining) {
-					if (remaining > 0) {
-						const { text } = truncateUtf8Bytes(data, remaining);
-						currentResult.stderr += text;
-						stderrBytes += Buffer.byteLength(text, "utf8");
+				if (settled) return;
+				if (!stderrTruncated) {
+					const remaining = MAX_STDERR_BYTES - stderrBytes;
+					const chunkBytes = Buffer.byteLength(data, "utf8");
+					if (chunkBytes > remaining) {
+						if (remaining > 0) {
+							const { text } = truncateUtf8Bytes(data, remaining);
+							currentResult.stderr += text;
+							stderrBytes += Buffer.byteLength(text, "utf8");
+						}
+						currentResult.stderr += STDERR_TRUNCATED_SUFFIX;
+						stderrTruncated = true;
+					} else {
+						currentResult.stderr += data;
+						stderrBytes += chunkBytes;
 					}
-					currentResult.stderr += STDERR_TRUNCATED_SUFFIX;
-					stderrTruncated = true;
-					return;
+					if (exited) schedulePostExit();
 				}
-				currentResult.stderr += data;
-				stderrBytes += chunkBytes;
 			});
 			proc.on("exit", (code: number | null, terminationSignal: NodeJS.Signals | null) => {
-				// If a grandchild inherited stdio pipes, settle promptly after child exit instead of hanging forever.
-				postExitTimer = setTimeout(() => {
-					if (settled) return;
-					flushBuffer();
-					finish({ code, signal: terminationSignal });
-					proc.stdout?.destroy?.();
-					proc.stderr?.destroy?.();
-					killProcessGroupIfTerminated();
-				}, postExitGraceMs);
-				unrefTimer(postExitTimer);
+				if (settled) return;
+				exited = true;
+				exitCode = code;
+				exitSignal = terminationSignal;
+				clearTimeout(timeoutTimer);
+				postExitStartedAt = performance.now();
+				maxDrainTimer = setTimeout(finalizePostExit, postExitMaxDrainMs);
+				unrefTimer(maxDrainTimer);
+				// If a grandchild inherited stdio pipes, settle promptly after child exit while still draining active data.
+				schedulePostExit();
 			});
 			proc.on("close", (code: number | null, terminationSignal: NodeJS.Signals | null) => {
 				if (settled) return;
 				flushBuffer();
 				finish({ code, signal: terminationSignal });
-				killProcessGroupIfTerminated();
+				reapProcessGroup();
 			});
 			proc.on("error", (error: Error) => {
 				finish({ code: null, signal: null, spawnError: error });

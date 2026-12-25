@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import notifyExtension, { sanitizeNotifyText } from "../extensions/notify.ts";
+import { makeCtx, withEnv } from "./helpers.ts";
 
 function captureNotify(
 	envOverrides: Record<string, string | undefined>,
@@ -16,46 +17,24 @@ function captureNotify(
 	} as unknown as ExtensionAPI;
 	notifyExtension(pi);
 
-	const prevEnv: Record<string, string | undefined> = {};
-	for (const [k, v] of Object.entries(envOverrides)) {
-		prevEnv[k] = process.env[k];
-		if (v === undefined) delete process.env[k];
-		else process.env[k] = v;
-	}
-	const writes: string[] = [];
-	const origWrite = process.stdout.write;
-	const origIsTTY = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
-	Object.defineProperty(process.stdout, "isTTY", { value: isTTY, configurable: true });
-	(process.stdout as any).write = (chunk: string | Uint8Array) => {
-		writes.push(String(chunk));
-		return true;
-	};
-
-	return run(handlers)
-		.finally(() => {
+	return withEnv(envOverrides, async () => {
+		const writes: string[] = [];
+		const origWrite = process.stdout.write;
+		const origIsTTY = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+		Object.defineProperty(process.stdout, "isTTY", { value: isTTY, configurable: true });
+		(process.stdout as any).write = (chunk: string | Uint8Array) => {
+			writes.push(String(chunk));
+			return true;
+		};
+		try {
+			await run(handlers);
+		} finally {
 			(process.stdout as any).write = origWrite;
 			if (origIsTTY) Object.defineProperty(process.stdout, "isTTY", origIsTTY);
 			else delete (process.stdout as any).isTTY;
-			for (const [k, v] of Object.entries(prevEnv)) {
-				if (v === undefined) delete process.env[k];
-				else process.env[k] = v;
-			}
-		})
-		.then(() => writes);
-}
-
-function makeCtx(mode: ExtensionContext["mode"]): ExtensionContext {
-	return {
-		cwd: "/tmp",
-		mode,
-		hasUI: mode === "tui" || mode === "rpc",
-		isProjectTrusted: () => false,
-		ui: {
-			confirm: async () => false,
-			notify: () => {},
-			theme: { fg: (_c, t) => t, bg: (_c, t) => t, bold: (t) => t, italic: (t) => t },
-		},
-	};
+		}
+		return writes;
+	});
 }
 
 describe("notify extension", () => {
@@ -64,11 +43,24 @@ describe("notify extension", () => {
 		assert.equal(sanitizeNotifyText(injected), "Repo title red end");
 	});
 
+	it("truncates sanitized notification text to 120 characters and drops control-only bodies", async () => {
+		const longText = "a".repeat(200);
+		assert.equal(sanitizeNotifyText(longText).length, 120);
+		assert.equal(sanitizeNotifyText("\x1b[31m\x1b[0m\u202e;:   "), "");
+
+		const writes = await captureNotify({ ZELLIJ: undefined, KITTY_WINDOW_ID: undefined }, true, async (h) => {
+			await h.ui_prompt_start!({ title: longText }, makeCtx("/tmp", { mode: "tui" }));
+		});
+		assert.equal(writes.length, 1);
+		const body = writes[0]!.split(";")[3]!.replace(/\x07$/, "");
+		assert.equal(body.length, 120);
+	});
+
 	it("emits OSC 777 in TUI mode outside Zellij and skips aborted runs", async () => {
 		const writes = await captureNotify({ ZELLIJ: undefined, KITTY_WINDOW_ID: undefined }, true, async (h) => {
-			await h.agent_settled({ aborted: true }, makeCtx("tui"));
-			await h.agent_settled({ aborted: false }, makeCtx("tui"));
-			await h.ui_prompt_start({ title: "Approve; deploy:\x07now" }, makeCtx("tui"));
+			await h.agent_settled!({ aborted: true }, makeCtx("/tmp", { mode: "tui" }));
+			await h.agent_settled!({ aborted: false }, makeCtx("/tmp", { mode: "tui" }));
+			await h.ui_prompt_start!({ title: "Approve; deploy:\x07now" }, makeCtx("/tmp", { mode: "tui" }));
 		});
 		assert.deepEqual(writes, [
 			"\x1b]777;notify;Pi;Ready for input\x07",
@@ -78,27 +70,27 @@ describe("notify extension", () => {
 
 	it("emits OSC 99 in Kitty TUI mode", async () => {
 		const writes = await captureNotify({ ZELLIJ: undefined, KITTY_WINDOW_ID: "42" }, true, async (h) => {
-			await h.agent_settled({ aborted: false }, makeCtx("tui"));
+			await h.agent_settled!({ aborted: false }, makeCtx("/tmp", { mode: "tui" }));
 		});
 		assert.deepEqual(writes, ["\x1b]99;i=1:d=0;Pi\x1b\\", "\x1b]99;i=1:p=body;Ready for input\x1b\\"]);
 	});
 
 	it("suppresses output inside Zellij, on non-TTY, and in json/rpc/print modes", async () => {
 		const zellijWrites = await captureNotify({ ZELLIJ: "1", KITTY_WINDOW_ID: undefined }, true, async (h) => {
-			await h.agent_settled({ aborted: false }, makeCtx("tui"));
+			await h.agent_settled!({ aborted: false }, makeCtx("/tmp", { mode: "tui" }));
 		});
 		assert.deepEqual(zellijWrites, []);
 
 		const nonTtyWrites = await captureNotify({ ZELLIJ: undefined, KITTY_WINDOW_ID: undefined }, false, async (h) => {
-			await h.agent_settled({ aborted: false }, makeCtx("tui"));
+			await h.agent_settled!({ aborted: false }, makeCtx("/tmp", { mode: "tui" }));
 		});
 		assert.deepEqual(nonTtyWrites, []);
 
 		const nonTuiWrites = await captureNotify({ ZELLIJ: undefined, KITTY_WINDOW_ID: undefined }, true, async (h) => {
-			await h.agent_settled({ aborted: false }, makeCtx("json"));
-			await h.agent_settled({ aborted: false }, makeCtx("rpc"));
-			await h.ui_prompt_start({ title: "Prompt" }, makeCtx("rpc"));
-			await h.agent_settled({ aborted: false }, makeCtx("print"));
+			await h.agent_settled!({ aborted: false }, makeCtx("/tmp", { mode: "json" }));
+			await h.agent_settled!({ aborted: false }, makeCtx("/tmp", { mode: "rpc", hasUI: true }));
+			await h.ui_prompt_start!({ title: "Prompt" }, makeCtx("/tmp", { mode: "rpc", hasUI: true }));
+			await h.agent_settled!({ aborted: false }, makeCtx("/tmp", { mode: "print" }));
 		});
 		assert.deepEqual(nonTuiWrites, []);
 	});

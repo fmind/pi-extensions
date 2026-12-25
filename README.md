@@ -45,15 +45,15 @@ Pin a full commit SHA in `~/.pi/agent/settings.json`:
 
 After adding the pinned entry to `~/.pi/agent/settings.json`, restart `pi` to load the three extensions automatically.
 
-| Environment variable         | Default            | Purpose                                                                   |
-| :--------------------------- | :----------------- | :------------------------------------------------------------------------ |
-| `PI_WEB_SEARCH_MODEL`        | `gemini-3.8-flash` | Override the Gemini model used by `web_search`                            |
-| `GOOGLE_CLOUD_PROJECT`       | ADC or `gcloud`    | GCP project for Vertex AI `web_search`                                    |
-| `GOOGLE_CLOUD_LOCATION`      | `global`           | Vertex AI location for `web_search`                                       |
-| `GOOGLE_CLOUD_QUOTA_PROJECT` | ADC quota project  | Optional `x-goog-user-project` billing header for Vertex AI               |
-| `GEMINI_API_KEY`             | unset              | Fallback Gemini Developer API key when Vertex AI ADC is unavailable       |
-| `PI_SUBAGENT_CONCURRENCY`    | `4` (`1` local)    | Cap parallel subagent workers (local providers and loopback URLs use `1`) |
-| `PI_SUBAGENT_TIMEOUT_MS`     | `600000`           | Per-subagent timeout in milliseconds (`1000` to `3600000`)                |
+| Environment variable         | Default            | Purpose                                                                                                   |
+| :--------------------------- | :----------------- | :-------------------------------------------------------------------------------------------------------- |
+| `PI_WEB_SEARCH_MODEL`        | `gemini-3.8-flash` | Override the Gemini model used by `web_search`                                                            |
+| `GOOGLE_CLOUD_PROJECT`       | ADC or `gcloud`    | GCP project for Vertex AI `web_search`                                                                    |
+| `GOOGLE_CLOUD_LOCATION`      | `global`           | Vertex AI location for `web_search`                                                                       |
+| `GOOGLE_CLOUD_QUOTA_PROJECT` | ADC quota project  | Optional `x-goog-user-project` billing header for Vertex AI                                               |
+| `GEMINI_API_KEY`             | unset              | Fallback Gemini Developer API key when Vertex AI ADC is unavailable                                       |
+| `PI_SUBAGENT_CONCURRENCY`    | `4` (`1` local)    | Cap parallel subagent workers from `1` to `8` (default `4`, or `1` for local providers and loopback URLs) |
+| `PI_SUBAGENT_TIMEOUT_MS`     | `600000`           | Per-subagent timeout in milliseconds (`1000` to `3600000`)                                                |
 
 ## Development
 

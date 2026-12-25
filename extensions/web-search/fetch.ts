@@ -5,7 +5,8 @@
 import { lookup } from "node:dns/promises";
 import * as https from "node:https";
 import { isIP } from "node:net";
-import { sanitizeTerminalText } from "../shared.ts";
+import type { AgentToolResult } from "@earendil-works/pi-agent-core";
+import { sanitizeTerminalText, toolError } from "../shared.ts";
 
 export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 const MAX_FETCH_BYTES = 512 * 1024;
@@ -18,7 +19,7 @@ function isPrivateIPv4(ipv4: string): boolean {
 	if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
 		return true;
 	}
-	const [a, b, c] = parts;
+	const [a, b, c] = parts as [number, number, number, number];
 	return (
 		a === 0 ||
 		a === 10 ||
@@ -127,7 +128,12 @@ const HTML_ENTITIES: Record<string, string> = {
 	"&#39;": "'",
 };
 
-const SKIP_HTML_TAGS = new Set(["script", "style", "noscript"]);
+const SKIP_CLOSE_PATTERNS: Readonly<Record<string, RegExp>> = {
+	script: /<\/script(?=[\s>])/gi,
+	style: /<\/style(?=[\s>])/gi,
+	noscript: /<\/noscript(?=[\s>])/gi,
+};
+
 const BLOCK_HTML_TAGS = new Set([
 	"p",
 	"div",
@@ -145,13 +151,49 @@ const BLOCK_HTML_TAGS = new Set([
 	"pre",
 ]);
 
+const ALLOWED_NON_TEXT_TYPES = new Set([
+	"application/json",
+	"application/xml",
+	"application/xhtml+xml",
+	"application/javascript",
+	"application/ecmascript",
+	"application/yaml",
+	"application/x-yaml",
+	"application/toml",
+	"application/x-www-form-urlencoded",
+]);
+
+function isSupportedTextContentType(contentType: string): boolean {
+	const mime = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+	if (!mime || mime.startsWith("text/")) return true;
+	return ALLOWED_NON_TEXT_TYPES.has(mime) || mime.endsWith("+json") || mime.endsWith("+xml");
+}
+
+function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+	if (buf.byteLength === 0) return buf;
+	let i = buf.byteLength - 1;
+	let cont = 0;
+	while (i >= 0 && cont < 3 && (buf[i]! & 0xc0) === 0x80) {
+		i--;
+		cont++;
+	}
+	if (i < 0) return buf.subarray(0, buf.byteLength - cont);
+	const lead = buf[i]!;
+	let expected = 1;
+	if ((lead & 0xe0) === 0xc0) expected = 2;
+	else if ((lead & 0xf0) === 0xe0) expected = 3;
+	else if ((lead & 0xf8) === 0xf0) expected = 4;
+	else if ((lead & 0x80) !== 0) return buf;
+	return buf.byteLength - i < expected ? buf.subarray(0, i) : buf;
+}
+
 export function htmlToReadableText(html: string): string {
 	const out: string[] = [];
 	let i = 0;
 	let skipTag: string | null = null;
 	while (i < html.length) {
 		if (skipTag) {
-			const closeRe = new RegExp(`</${skipTag}(?=[\\s>])`, "gi");
+			const closeRe = SKIP_CLOSE_PATTERNS[skipTag]!;
 			closeRe.lastIndex = i;
 			const match = closeRe.exec(html);
 			if (!match) break;
@@ -183,7 +225,7 @@ export function htmlToReadableText(html: string): string {
 		const rawName = (isClose ? tagBody.slice(1) : tagBody).trimStart();
 		const nameEnd = rawName.search(/[\s/]/);
 		const tagName = (nameEnd === -1 ? rawName : rawName.slice(0, nameEnd)).toLowerCase();
-		if (!isClose && SKIP_HTML_TAGS.has(tagName)) {
+		if (!isClose && Object.hasOwn(SKIP_CLOSE_PATTERNS, tagName)) {
 			skipTag = tagName;
 		} else if (tagName === "br" || (isClose && BLOCK_HTML_TAGS.has(tagName))) {
 			out.push("\n");
@@ -205,6 +247,8 @@ export interface ValidatedTarget {
 	address: string;
 	family: 4 | 6;
 }
+
+export type TargetResolveErrorKind = "blocked" | "dns_failed" | "aborted";
 
 function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return promise;
@@ -229,18 +273,24 @@ export async function resolvePublicHttpsTarget(
 	url: URL,
 	lookupFn: typeof lookup = lookup,
 	signal?: AbortSignal,
-): Promise<{ targets?: ValidatedTarget[]; error?: string }> {
-	if (url.protocol !== "https:") return { error: "web_fetch only allows public https:// URLs." };
-	if (url.port && url.port !== "443") return { error: "web_fetch only allows HTTPS port 443." };
-	if (url.username || url.password) return { error: "web_fetch rejects URLs containing credentials." };
-	if (isPrivateHost(url.hostname)) return { error: "web_fetch only allows public https:// URLs." };
+): Promise<{ targets?: ValidatedTarget[]; error?: string; errorKind?: TargetResolveErrorKind }> {
+	if (url.protocol !== "https:") return { error: "web_fetch only allows public https:// URLs.", errorKind: "blocked" };
+	if (url.port && url.port !== "443") {
+		return { error: "web_fetch only allows HTTPS port 443.", errorKind: "blocked" };
+	}
+	if (url.username || url.password) {
+		return { error: "web_fetch rejects URLs containing credentials.", errorKind: "blocked" };
+	}
+	if (isPrivateHost(url.hostname)) {
+		return { error: "web_fetch only allows public https:// URLs.", errorKind: "blocked" };
+	}
 	const host = url.hostname.replace(/^\[|\]$/g, "");
 	const directFamily = isIP(host);
 	if (directFamily === 4 || directFamily === 6) {
 		return { targets: [{ address: host, family: directFamily }] };
 	}
 	if (signal?.aborted) {
-		return { error: `web_fetch aborted while resolving host: ${host}` };
+		return { error: `web_fetch aborted while resolving host: ${host}`, errorKind: "aborted" };
 	}
 	try {
 		const resolved = (await raceWithAbort(lookupFn(host, { all: true, verbatim: true }), signal)) as Array<{
@@ -248,23 +298,24 @@ export async function resolvePublicHttpsTarget(
 			family: number;
 		}>;
 		if (resolved.length === 0) {
-			return { error: `web_fetch failed to resolve host: ${host}` };
+			return { error: `web_fetch failed to resolve host: ${host}`, errorKind: "dns_failed" };
 		}
 		const targets: ValidatedTarget[] = [];
 		for (const entry of resolved) {
 			const addrFamily = isIP(entry.address);
 			if (addrFamily === 0 || isPrivateHost(entry.address)) {
-				return { error: "web_fetch blocked host resolving to a private or reserved IP address." };
+				return {
+					error: "web_fetch blocked host resolving to a private or reserved IP address.",
+					errorKind: "blocked",
+				};
 			}
 			targets.push({ address: entry.address, family: addrFamily });
 		}
 		return { targets };
 	} catch {
-		return {
-			error: signal?.aborted
-				? `web_fetch aborted while resolving host: ${host}`
-				: `web_fetch failed to resolve host: ${host}`,
-		};
+		return signal?.aborted
+			? { error: `web_fetch aborted while resolving host: ${host}`, errorKind: "aborted" }
+			: { error: `web_fetch failed to resolve host: ${host}`, errorKind: "dns_failed" };
 	}
 }
 
@@ -272,8 +323,10 @@ export interface PinnedResponse {
 	status: number;
 	location?: string;
 	contentType: string;
+	contentEncoding?: string;
 	body: string;
 	truncated: boolean;
+	rejectedError?: { code: "unsupported_encoding" | "unsupported_content_type"; message: string };
 }
 
 export function fetchPinnedHttps(
@@ -307,6 +360,7 @@ export function fetchPinnedHttps(
 				servername: isIP(hostname) ? undefined : hostname,
 				headers: {
 					Accept: "text/markdown, text/plain, text/html;q=0.9, application/json;q=0.8",
+					"Accept-Encoding": "identity",
 					"User-Agent": "pi-web-fetch/1.0",
 				},
 				signal,
@@ -327,13 +381,65 @@ export function fetchPinnedHttps(
 				const status = res.statusCode ?? 0;
 				const location = typeof res.headers.location === "string" ? res.headers.location : undefined;
 				const contentType = typeof res.headers["content-type"] === "string" ? res.headers["content-type"] : "";
+				const rawEncoding = res.headers["content-encoding"];
+				const contentEncoding = (
+					Array.isArray(rawEncoding) ? rawEncoding.join(", ") : typeof rawEncoding === "string" ? rawEncoding : ""
+				)
+					.trim()
+					.toLowerCase();
 				if (status >= 300 && status < 400 && location) {
 					if (!settled) {
 						settled = true;
-						resolve({ status, location, contentType, body: "", truncated: false });
+						resolve({
+							status,
+							location,
+							contentType,
+							contentEncoding: contentEncoding || undefined,
+							body: "",
+							truncated: false,
+						});
 					}
 					res.destroy();
 					return;
+				}
+				if (status >= 200 && status < 300) {
+					if (contentEncoding && contentEncoding !== "identity") {
+						if (!settled) {
+							settled = true;
+							resolve({
+								status,
+								contentType,
+								contentEncoding,
+								body: "",
+								truncated: false,
+								rejectedError: {
+									code: "unsupported_encoding",
+									message: `web_fetch does not support Content-Encoding: ${sanitizeTerminalText(contentEncoding, true)}`,
+								},
+							});
+						}
+						res.destroy();
+						return;
+					}
+					if (!isSupportedTextContentType(contentType)) {
+						const mime = contentType.split(";", 1)[0]?.trim() || contentType;
+						if (!settled) {
+							settled = true;
+							resolve({
+								status,
+								contentType,
+								contentEncoding: contentEncoding || undefined,
+								body: "",
+								truncated: false,
+								rejectedError: {
+									code: "unsupported_content_type",
+									message: `web_fetch does not support Content-Type: ${sanitizeTerminalText(mime, true)}`,
+								},
+							});
+						}
+						res.destroy();
+						return;
+					}
 				}
 				const chunks: Buffer[] = [];
 				let total = 0;
@@ -341,7 +447,25 @@ export function fetchPinnedHttps(
 				const finish = () => {
 					if (settled) return;
 					settled = true;
-					resolve({ status, location, contentType, body: Buffer.concat(chunks, total).toString("utf-8"), truncated });
+					const rawBuf = Buffer.concat(chunks, total);
+					const mime = contentType.split(";", 1)[0]?.trim() ?? "";
+					if (status >= 200 && status < 300 && !mime && rawBuf.includes(0)) {
+						resolve({
+							status,
+							location,
+							contentType,
+							contentEncoding: contentEncoding || undefined,
+							body: "",
+							truncated: false,
+							rejectedError: {
+								code: "unsupported_content_type",
+								message: "web_fetch rejected binary response without text Content-Type.",
+							},
+						});
+						return;
+					}
+					const body = (truncated ? trimIncompleteUtf8Tail(rawBuf) : rawBuf).toString("utf-8");
+					resolve({ status, location, contentType, contentEncoding: contentEncoding || undefined, body, truncated });
 				};
 				res.on("data", (chunk: Buffer) => {
 					if (settled) return;
@@ -383,18 +507,14 @@ export interface WebFetchOptions {
 	maxRedirects?: number;
 }
 
-export interface WebFetchResult {
-	content: Array<{ type: "text"; text: string }>;
-	details: Record<string, unknown>;
-	isError?: boolean;
-}
-
-function fetchError(text: string, details: Record<string, unknown>): WebFetchResult {
-	return {
-		content: [{ type: "text", text }],
-		details: { ...details, isError: true },
-		isError: true,
-	};
+export interface WebFetchDetails {
+	url?: string;
+	chars?: number;
+	truncated?: boolean;
+	contentType?: string;
+	contentEncoding?: string;
+	error?: string;
+	status?: number;
 }
 
 export async function executeWebFetch(
@@ -402,12 +522,12 @@ export async function executeWebFetch(
 	maxChars?: number,
 	signal?: AbortSignal,
 	options: WebFetchOptions = {},
-): Promise<WebFetchResult> {
+): Promise<AgentToolResult<WebFetchDetails>> {
 	let currentUrl: URL;
 	try {
 		currentUrl = new URL(rawUrl);
 	} catch {
-		return fetchError(`Invalid URL: ${sanitizeTerminalText(rawUrl, true)}`, { error: "invalid_url" });
+		return toolError<WebFetchDetails>(`Invalid URL: ${sanitizeTerminalText(rawUrl, true)}`, { error: "invalid_url" });
 	}
 
 	const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
@@ -420,36 +540,52 @@ export async function executeWebFetch(
 		const validated = await resolvePublicHttpsTarget(currentUrl, options.lookupFn, combinedSignal);
 		if (validated.error || !validated.targets || validated.targets.length === 0) {
 			const reason = validated.error ?? "web_fetch only allows public https:// URLs.";
-			return fetchError(hop > 0 ? `Blocked redirect: ${reason}` : reason, {
-				error: hop > 0 ? "blocked_redirect" : "blocked_url",
-			});
+			if (validated.errorKind === "blocked") {
+				return toolError<WebFetchDetails>(hop > 0 ? `Blocked redirect: ${reason}` : reason, {
+					error: hop > 0 ? "blocked_redirect" : "blocked_url",
+				});
+			}
+			return toolError<WebFetchDetails>(reason, { error: validated.errorKind ?? "dns_failed" });
 		}
 		try {
 			response = await fetchPinnedHttps(currentUrl, validated.targets, combinedSignal, maxBytes, options.requestFn);
 		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error);
-			return fetchError(`web_fetch failed: ${sanitizeTerminalText(msg, true)}`, { error: "fetch_failed" });
+			return toolError<WebFetchDetails>(`web_fetch failed: ${sanitizeTerminalText(msg, true)}`, {
+				error: "fetch_failed",
+			});
 		}
 		if (response.status >= 300 && response.status < 400 && response.location) {
 			if (hop === maxRedirects) {
-				return fetchError(`web_fetch exceeded ${maxRedirects} redirects.`, { error: "too_many_redirects" });
+				return toolError<WebFetchDetails>(`web_fetch exceeded ${maxRedirects} redirects.`, {
+					error: "too_many_redirects",
+				});
 			}
 			try {
 				currentUrl = new URL(response.location, currentUrl);
 			} catch {
-				return fetchError("web_fetch received an invalid redirect URL.", { error: "blocked_redirect" });
+				return toolError<WebFetchDetails>("web_fetch received an invalid redirect URL.", {
+					error: "blocked_redirect",
+				});
 			}
 			continue;
 		}
 		break;
 	}
 	if (!response) {
-		return fetchError("web_fetch failed: no response received.", { error: "no_response" });
+		return toolError<WebFetchDetails>("web_fetch failed: no response received.", { error: "no_response" });
 	}
 	const finalUrl = currentUrl;
 	if (response.status < 200 || response.status >= 300) {
-		return fetchError(`web_fetch failed: HTTP ${response.status} for ${finalUrl.toString()}`, {
+		return toolError<WebFetchDetails>(`web_fetch failed: HTTP ${response.status} for ${finalUrl.toString()}`, {
 			status: response.status,
+		});
+	}
+	if (response.rejectedError) {
+		return toolError<WebFetchDetails>(response.rejectedError.message, {
+			error: response.rejectedError.code,
+			contentType: response.contentType,
+			...(response.contentEncoding ? { contentEncoding: response.contentEncoding } : {}),
 		});
 	}
 

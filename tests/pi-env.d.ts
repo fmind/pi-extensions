@@ -26,7 +26,7 @@ declare interface Buffer extends Uint8Array {
 }
 
 declare var Buffer: {
-	from(input: string | Uint8Array, encoding?: string): Buffer;
+	from(input: string | Uint8Array | readonly number[], encoding?: string): Buffer;
 	concat(list: readonly Uint8Array[], totalLength?: number): Buffer;
 	byteLength(str: string, encoding?: string): number;
 };
@@ -50,6 +50,7 @@ declare module "node:assert/strict" {
 		ok(value: unknown, message?: string): asserts value;
 		match(str: string, regexp: RegExp, message?: string): void;
 		doesNotMatch(str: string, regexp: RegExp, message?: string): void;
+		throws(block: () => unknown, error?: RegExp | Error, message?: string): void;
 		rejects(
 			block: Promise<unknown> | (() => Promise<unknown>),
 			error?: RegExp | Error,
@@ -99,7 +100,6 @@ declare module "node:events" {
 		on(event: string, listener: (...args: any[]) => void): this;
 		once(event: string, listener: (...args: any[]) => void): this;
 		emit(event: string, ...args: any[]): boolean;
-		listenerCount(event: string): number;
 	}
 }
 
@@ -202,7 +202,6 @@ declare module "node:path" {
 declare module "node:test" {
 	export function describe(name: string, fn: () => void | Promise<void>): void;
 	export function it(name: string, fn: () => void | Promise<void>): void;
-	export function test(name: string, fn: () => void | Promise<void>): void;
 }
 
 declare module "node:url" {
@@ -281,6 +280,7 @@ declare module "@earendil-works/pi-tui" {
 	export class Text {
 		readonly text: string;
 		constructor(text: string, paddingX?: number, paddingY?: number);
+		setText?(text: string): void;
 	}
 	export class Container {
 		readonly children: any[];
@@ -298,11 +298,37 @@ declare module "@earendil-works/pi-tui" {
 
 declare module "@earendil-works/pi-coding-agent" {
 	import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
-	import type { Model } from "@earendil-works/pi-ai";
+	import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 	export const CONFIG_DIR_NAME: string;
 	export const DEFAULT_MAX_BYTES: number;
 	export const DEFAULT_MAX_LINES: number;
 	export type JsonAgentSessionEvent = Record<string, any>;
+	export type ToolExposure = "direct" | "model-only" | "codemode" | "deferred" | "hidden";
+	export interface ToolAnnotations {
+		readOnlyHint?: boolean;
+		destructiveHint?: boolean;
+		idempotentHint?: boolean;
+		openWorldHint?: boolean;
+	}
+	export interface UsageRecord {
+		kind: string;
+		provider: string;
+		model: string;
+		usage: NonNullable<AssistantMessage["usage"]>;
+		note?: string;
+	}
+	export interface AgentSettledEvent {
+		aborted?: boolean;
+	}
+	export interface UiPromptStartEvent {
+		reason?: "ui_prompt";
+		kind?: "select" | "confirm" | "input" | "editor" | "custom";
+		title?: string;
+	}
+	export interface SessionShutdownEvent {
+		reason?: "quit" | "reload" | "new" | "resume" | "fork";
+		targetSessionFile?: string;
+	}
 	export function getAgentDir(): string;
 	export function parseFrontmatter<T = Record<string, any>>(content: string): { frontmatter: T; body: string };
 	export function formatReadLineRange(offset?: unknown, limit?: unknown): string;
@@ -327,8 +353,10 @@ declare module "@earendil-works/pi-coding-agent" {
 		keyHint(keybinding: string, description: string): string;
 		keyText?(keybinding: string): string;
 		expanded?: boolean;
+		isPartial?: boolean;
 		isError?: boolean;
 		argsComplete?: boolean;
+		lastComponent?: unknown;
 	}
 	export interface ExtensionContext {
 		readonly cwd: string;
@@ -337,6 +365,7 @@ declare module "@earendil-works/pi-coding-agent" {
 		readonly signal?: AbortSignal;
 		readonly model?: Model<any>;
 		readonly thinkingLevel?: ThinkingLevel;
+		getSystemPrompt?(): string;
 		isProjectTrusted(): boolean;
 		ui: {
 			confirm(title: string, message: string, options?: { signal?: AbortSignal; timeout?: number }): Promise<boolean>;
@@ -349,6 +378,9 @@ declare module "@earendil-works/pi-coding-agent" {
 		label?: string;
 		description: string;
 		promptSnippet?: string;
+		promptGuidelines?: string[];
+		exposure?: ToolExposure;
+		annotations?: ToolAnnotations;
 		parameters: any;
 		execute(
 			toolCallId: string,
@@ -360,15 +392,19 @@ declare module "@earendil-works/pi-coding-agent" {
 		renderCall?(args: any, theme: ExtensionTheme, context?: ToolRenderContext): any;
 		renderResult?(
 			result: AgentToolResult<any>,
-			options: { expanded: boolean },
+			options: { expanded: boolean; isPartial?: boolean },
 			theme: ExtensionTheme,
 			context?: ToolRenderContext,
 		): any;
 	}
 	export interface ExtensionAPI {
+		on(event: "agent_settled", handler: (event: AgentSettledEvent, ctx: ExtensionContext) => any): void;
+		on(event: "ui_prompt_start", handler: (event: UiPromptStartEvent, ctx: ExtensionContext) => any): void;
+		on(event: "session_shutdown", handler: (event: SessionShutdownEvent, ctx: ExtensionContext) => any): void;
 		on(event: string, handler: (event: any, ctx: ExtensionContext) => any): void;
 		registerTool(tool: ToolDefinition): void;
-		appendUsage(entry: Record<string, any>): void;
+		appendUsage(entry: UsageRecord): void;
+		getCommands?(): Array<{ name: string }>;
 		exec(
 			command: string,
 			args?: string[],

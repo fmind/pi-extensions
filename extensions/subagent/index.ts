@@ -6,6 +6,7 @@
  */
 
 import * as path from "node:path";
+import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	CONFIG_DIR_NAME,
@@ -14,7 +15,7 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { sanitizeTerminalText } from "../shared.ts";
+import { sanitizeTerminalText, toolError } from "../shared.ts";
 import {
 	type AgentConfig,
 	type AgentDiscoveryResult,
@@ -24,15 +25,9 @@ import {
 	resolveAgent,
 } from "./agents.ts";
 import { renderSubagentCall, renderSubagentResult } from "./render.ts";
+import { type DispatchDefaults, type RunAgentOptions, type RunSingleAgentParams, runSingleAgent } from "./runner.ts";
 import {
 	createResult,
-	type DispatchDefaults,
-	type OnUpdateCallback,
-	type RunAgentOptions,
-	runSingleAgent,
-	truncateModelOutput,
-} from "./runner.ts";
-import {
 	formatFailureStatus,
 	getFinalOutput,
 	getResultOutput,
@@ -44,11 +39,17 @@ import {
 	resolveParallelConcurrency,
 	type SingleResult,
 	type SubagentDetails,
+	truncateChainPrevious,
+	truncateModelOutput,
 	truncateParallelOutput,
 } from "./utils.ts";
 
 const PARALLEL_TOTAL_BUDGET_BYTES = 48 * 1024;
+const DEFAULT_SHUTDOWN_GRACE_MS = 1_500;
 const VALID_SCOPES = new Set<AgentScope>(["user", "project", "both"]);
+
+type TaskInput = { agent: string; task: string; cwd?: string };
+type SubagentUpdateFn = ((partial: AgentToolResult<SubagentDetails>) => void) | undefined;
 
 interface PendingProjectAgent {
 	agent: AgentConfig;
@@ -83,17 +84,75 @@ const SubagentParams = Type.Object({
 	cwd: Type.Optional(Type.String({ description: "Working directory inside the workspace (single mode)" })),
 });
 
-export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = {}) {
+function makeDetails(mode: SubagentDetails["mode"], results: SingleResult[]): SubagentDetails {
+	return { mode, results };
+}
+
+export interface SubagentExtensionOptions extends Omit<RunAgentOptions, "registerCleanup"> {
+	shutdownGraceMs?: number;
+}
+
+interface SessionState {
+	abort: AbortController;
+	runs: Set<Promise<SingleResult>>;
+	cleanups: Set<() => void>;
+}
+
+function createSessionState(): SessionState {
+	return { abort: new AbortController(), runs: new Set(), cleanups: new Set() };
+}
+
+export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionOptions = {}) {
 	// Session cache of interactively approved project-local agents keyed by realPath -> content SHA-256.
 	// Never rely on ctx.isProjectTrusted(), because Pi does not include .pi/agents/ in its trust triggers.
 	const approvedProjectAgents = new Map<string, string>();
-	let sessionAbort = new AbortController();
+	let sessionState = createSessionState();
 
-	pi.on("session_shutdown", () => {
-		const prev = sessionAbort;
-		sessionAbort = new AbortController();
+	const trackRun = (state: SessionState, params: RunSingleAgentParams): Promise<SingleResult> => {
+		const options: RunAgentOptions = {
+			...defaultRunOptions,
+			...params.options,
+			registerCleanup(reap) {
+				state.cleanups.add(reap);
+				return () => {
+					state.cleanups.delete(reap);
+				};
+			},
+		};
+		const promise = runSingleAgent({ ...params, options });
+		state.runs.add(promise);
+		void promise.finally(() => {
+			state.runs.delete(promise);
+		});
+		return promise;
+	};
+
+	pi.on("session_shutdown", async () => {
+		const prev = sessionState;
+		sessionState = createSessionState();
 		approvedProjectAgents.clear();
-		prev.abort();
+		prev.abort.abort();
+		const pending = Array.from(prev.runs);
+		if (pending.length === 0) return;
+		let graceTimer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				Promise.allSettled(pending),
+				new Promise<void>((resolve) => {
+					graceTimer = setTimeout(resolve, defaultRunOptions.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS);
+					(graceTimer as { unref?: () => void }).unref?.();
+				}),
+			]);
+		} finally {
+			if (graceTimer) clearTimeout(graceTimer);
+		}
+		for (const cleanup of Array.from(prev.cleanups)) {
+			try {
+				cleanup();
+			} catch {
+				/* ignore cleanup failure */
+			}
+		}
 	});
 
 	async function confirmProjectScopedAgents(
@@ -137,41 +196,206 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 		return true;
 	}
 
+	async function executeChain(
+		state: SessionState,
+		chainSteps: TaskInput[],
+		resolvedChain: ResolvedAgent[],
+		dispatchDefaults: DispatchDefaults,
+		runSignal: AbortSignal,
+		onUpdate: SubagentUpdateFn,
+	): Promise<AgentToolResult<SubagentDetails>> {
+		const results: SingleResult[] = [];
+		let previousOutput = "";
+		for (let i = 0; i < chainSteps.length; i++) {
+			const step = chainSteps[i]!;
+			const safePrevious = truncateChainPrevious(previousOutput);
+			const expandedTask = step.task.replace(/\{previous\}/g, () => safePrevious);
+			if (Buffer.byteLength(expandedTask, "utf8") > MAX_CHAIN_TASK_BYTES) {
+				const failed = createResult(step.agent, step.task, "failed", {
+					step: i + 1,
+					errorMessage: `Chain step ${i + 1} expanded task exceeds ${MAX_CHAIN_TASK_BYTES} bytes.`,
+				});
+				results.push(failed);
+				return toolError(
+					`Chain stopped at step ${i + 1} (${step.agent}): ${failed.errorMessage}`,
+					makeDetails("chain", results),
+				);
+			}
+			const onProgress = onUpdate
+				? (current: SingleResult) => {
+						onUpdate({
+							content: [{ type: "text", text: getFinalOutput(current.messages) || "(running...)" }],
+							details: makeDetails("chain", [...results, current]),
+						});
+					}
+				: undefined;
+			const result = await trackRun(state, {
+				pi,
+				dispatchDefaults,
+				resolvedAgent: resolvedChain[i]!,
+				agentName: step.agent,
+				task: expandedTask,
+				step: i + 1,
+				signal: runSignal,
+				onProgress,
+			});
+			results.push(result);
+			if (isFailedResult(result)) {
+				const msg = `Chain stopped at step ${i + 1} (${step.agent}): ${getResultOutput(result)}`;
+				return toolError(truncateModelOutput(msg), makeDetails("chain", results));
+			}
+			previousOutput = getFinalOutput(result.messages);
+		}
+		const lastOut = getFinalOutput(results[results.length - 1]!.messages) || "(no output)";
+		return {
+			content: [{ type: "text", text: truncateModelOutput(lastOut) }],
+			details: makeDetails("chain", results),
+		};
+	}
+
+	async function executeParallel(
+		state: SessionState,
+		parallelTasks: TaskInput[],
+		resolvedTasks: ResolvedAgent[],
+		dispatchDefaults: DispatchDefaults,
+		ctx: ExtensionContext,
+		runSignal: AbortSignal,
+		onUpdate: SubagentUpdateFn,
+	): Promise<AgentToolResult<SubagentDetails>> {
+		const allResults: SingleResult[] = parallelTasks.map((t) => createResult(t.agent, t.task, "pending"));
+		const emitParallelUpdate = () => {
+			if (!onUpdate) return;
+			const running = allResults.filter((r) => r.status === "running").length;
+			const pending = allResults.filter((r) => r.status === "pending").length;
+			const done = allResults.length - running - pending;
+			try {
+				onUpdate({
+					content: [
+						{
+							type: "text",
+							text: `Parallel: ${done}/${allResults.length} done, ${running} running, ${pending} pending...`,
+						},
+					],
+					details: makeDetails("parallel", [...allResults]),
+				});
+			} catch {
+				/* ignore disposed UI callback during shutdown */
+			}
+		};
+		const concurrency = resolveParallelConcurrency(ctx.model?.provider, {
+			baseUrl: ctx.model?.baseUrl,
+			taskModels: resolvedTasks.map((r) => r.agent?.model),
+		});
+		const results = await mapWithConcurrencyLimit(parallelTasks, concurrency, async (t, index) => {
+			const result = await trackRun(state, {
+				pi,
+				dispatchDefaults,
+				resolvedAgent: resolvedTasks[index]!,
+				agentName: t.agent,
+				task: t.task,
+				signal: runSignal,
+				onProgress(current) {
+					allResults[index] = current;
+					emitParallelUpdate();
+				},
+			});
+			allResults[index] = result;
+			emitParallelUpdate();
+			return result;
+		});
+		const successCount = results.filter((r) => !isFailedResult(r)).length;
+		const perTaskBudget = Math.floor(PARALLEL_TOTAL_BUDGET_BYTES / results.length);
+		const summaries = results.map((r) => {
+			const status = isFailedResult(r) ? formatFailureStatus(r) : r.status;
+			return `### [${r.agent}] ${status}\n\n${truncateParallelOutput(getResultOutput(r), perTaskBudget)}`;
+		});
+		const text = truncateModelOutput(
+			`Parallel: ${successCount}/${results.length} succeeded\n\n${summaries.join("\n\n---\n\n")}`,
+		);
+		const details = makeDetails("parallel", results);
+		if (results.some(isFailedResult)) {
+			return toolError(text, details);
+		}
+		return {
+			content: [{ type: "text", text }],
+			details,
+		};
+	}
+
+	async function executeSingle(
+		state: SessionState,
+		agentName: string,
+		task: string,
+		resolvedSingle: ResolvedAgent,
+		dispatchDefaults: DispatchDefaults,
+		runSignal: AbortSignal,
+		onUpdate: SubagentUpdateFn,
+	): Promise<AgentToolResult<SubagentDetails>> {
+		const onProgress = onUpdate
+			? (current: SingleResult) => {
+					onUpdate({
+						content: [{ type: "text", text: getFinalOutput(current.messages) || "(running...)" }],
+						details: makeDetails("single", [current]),
+					});
+				}
+			: undefined;
+		const result = await trackRun(state, {
+			pi,
+			dispatchDefaults,
+			resolvedAgent: resolvedSingle,
+			agentName,
+			task,
+			signal: runSignal,
+			onProgress,
+		});
+		const failed = isFailedResult(result);
+		const text = truncateModelOutput(
+			failed
+				? `Agent ${formatFailureStatus(result)}: ${getResultOutput(result)}`
+				: getFinalOutput(result.messages) || "(no output)",
+		);
+		const details = makeDetails("single", [result]);
+		return failed ? toolError(text, details) : { content: [{ type: "text", text }], details };
+	}
+
+	const userAgentsDir = path.join(getAgentDir(), "agents");
+	const customUserAgents = discoverAgents(process.cwd(), "user")
+		.agents.filter((a) => !a.filePath.startsWith("<builtin:"))
+		.map((a) => a.name);
+	const userAgentsClause =
+		customUserAgents.length > 0
+			? `plus user agents in ${userAgentsDir} (${customUserAgents.slice(0, 10).join(", ")}${customUserAgents.length > 10 ? `, +${customUserAgents.length - 10} more` : ""}).`
+			: `plus any user agents in ${userAgentsDir}.`;
+
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
 		description: [
 			"Delegate tasks to specialized subagents with isolated context.",
-			"Built-in agents: research (read-only codebase) and worker (scoped edits/tests), plus user reviewers in",
-			`${path.join(getAgentDir(), "agents")} (fmind-review-*).`,
+			`Built-in agents: research (read-only codebase) and worker (scoped edits/tests), ${userAgentsClause}`,
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
 			`Default agent scope is "user". To include project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
 		].join(" "),
 		promptSnippet:
-			"Delegate isolated tasks to subagents (built-in research/worker or fmind-review-* reviewers) in single, parallel, or chain mode",
+			"Delegate isolated tasks to subagents (built-in research/worker or user agents) in single, parallel, or chain mode",
+		promptGuidelines: [
+			"Use subagent to isolate codebase research, scoped edits, or fresh-context reviews without crowding the main conversation.",
+			`Keep agentScope at "user" unless project-local agents in ${CONFIG_DIR_NAME}/agents are explicitly needed.`,
+		],
+		exposure: "model-only",
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const rawScope = params.agentScope ?? "user";
-			const makeDetails =
-				(mode: "single" | "parallel" | "chain", forceError = false) =>
-				(results: SingleResult[]): SubagentDetails => ({
-					mode,
-					results,
-					isError: forceError || results.some(isFailedResult),
-				});
 			if (typeof rawScope !== "string" || !VALID_SCOPES.has(rawScope as AgentScope)) {
-				return {
-					content: [
-						{ type: "text", text: `Invalid agentScope: ${String(rawScope)}. Expected "user", "project", or "both".` },
-					],
-					details: makeDetails("single", true)([]),
-					isError: true,
-				};
+				return toolError(
+					`Invalid agentScope: ${String(rawScope)}. Expected "user", "project", or "both".`,
+					makeDetails("single", []),
+				);
 			}
 			const agentScope = rawScope as AgentScope;
-			const currentSessionAbort = sessionAbort;
-			const runSignal = signal ? AbortSignal.any([signal, currentSessionAbort.signal]) : currentSessionAbort.signal;
+			const currentState = sessionState;
+			const runSignal = signal ? AbortSignal.any([signal, currentState.abort.signal]) : currentState.abort.signal;
 			const dispatchDefaults: DispatchDefaults = {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				thinkingLevel: ctx.thinkingLevel,
@@ -184,35 +408,25 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 			if (Number(hasChain) + Number(hasTasks) + Number(hasSingle) !== 1) {
 				const discovery = discoverAgents(ctx.cwd, agentScope);
 				const available = discovery.agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
-				return {
-					content: [
-						{ type: "text", text: `Invalid parameters. Provide exactly one mode.\nAvailable agents: ${available}` },
-					],
-					details: makeDetails("single", true)([]),
-					isError: true,
-				};
+				return toolError(
+					`Invalid parameters. Provide exactly one mode.\nAvailable agents: ${available}`,
+					makeDetails("single", []),
+				);
 			}
 
-			const chainSteps: Array<{ agent: string; task: string; cwd?: string }> = params.chain ?? [];
-			const parallelTasks: Array<{ agent: string; task: string; cwd?: string }> = params.tasks ?? [];
+			const chainSteps: TaskInput[] = params.chain ?? [];
+			const parallelTasks: TaskInput[] = params.tasks ?? [];
 			if (chainSteps.length > MAX_CHAIN_STEPS) {
-				return {
-					content: [{ type: "text", text: `Too many chain steps (${chainSteps.length}). Max is ${MAX_CHAIN_STEPS}.` }],
-					details: makeDetails("chain", true)([]),
-					isError: true,
-				};
+				return toolError(
+					`Too many chain steps (${chainSteps.length}). Max is ${MAX_CHAIN_STEPS}.`,
+					makeDetails("chain", []),
+				);
 			}
 			if (parallelTasks.length > MAX_PARALLEL_TASKS) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Too many parallel tasks (${parallelTasks.length}). Max is ${MAX_PARALLEL_TASKS}.`,
-						},
-					],
-					details: makeDetails("parallel", true)([]),
-					isError: true,
-				};
+				return toolError(
+					`Too many parallel tasks (${parallelTasks.length}). Max is ${MAX_PARALLEL_TASKS}.`,
+					makeDetails("parallel", []),
+				);
 			}
 
 			const discoveryCache = new Map<string, AgentDiscoveryResult>();
@@ -230,160 +444,28 @@ export default function (pi: ExtensionAPI, defaultRunOptions: RunAgentOptions = 
 			if (selected.some((r) => r.agent?.source === "project")) {
 				const userAgentNames = new Set(discoverAgents(ctx.cwd, "user").agents.map((a) => a.name));
 				if (!(await confirmProjectScopedAgents(ctx, selected, userAgentNames, runSignal))) {
-					return {
-						content: [{ type: "text", text: "Canceled: project-local agents not approved." }],
-						details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single", true)([]),
-						isError: true,
-					};
+					return toolError(
+						"Canceled: project-local agents not approved.",
+						makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single", []),
+					);
 				}
 			}
 
-			if (chainSteps.length > 0) {
-				const results: SingleResult[] = [];
-				let previousOutput = "";
-				for (let i = 0; i < chainSteps.length; i++) {
-					const step = chainSteps[i]!;
-					const safePrevious = truncateParallelOutput(previousOutput);
-					const expandedTask = step.task.replace(/\{previous\}/g, () => safePrevious);
-					if (Buffer.byteLength(expandedTask, "utf8") > MAX_CHAIN_TASK_BYTES) {
-						const failed = createResult(step.agent, step.task, "failed", {
-							step: i + 1,
-							errorMessage: `Chain step ${i + 1} expanded task exceeds ${MAX_CHAIN_TASK_BYTES} bytes.`,
-						});
-						results.push(failed);
-						return {
-							content: [
-								{ type: "text", text: `Chain stopped at step ${i + 1} (${step.agent}): ${failed.errorMessage}` },
-							],
-							details: makeDetails("chain")(results),
-							isError: true,
-						};
-					}
-					const chainUpdate: OnUpdateCallback | undefined = onUpdate
-						? (partial) => {
-								const cur = partial.details?.results[0];
-								if (cur) onUpdate({ content: partial.content, details: makeDetails("chain")([...results, cur]) });
-							}
-						: undefined;
-					const result = await runSingleAgent(
-						pi,
-						dispatchDefaults,
-						resolvedChain[i]!,
-						step.agent,
-						expandedTask,
-						i + 1,
-						runSignal,
-						chainUpdate,
-						makeDetails("chain"),
-						defaultRunOptions,
-					);
-					results.push(result);
-					if (isFailedResult(result)) {
-						const msg = `Chain stopped at step ${i + 1} (${step.agent}): ${getResultOutput(result)}`;
-						return {
-							content: [{ type: "text", text: truncateModelOutput(msg) }],
-							details: makeDetails("chain")(results),
-							isError: true,
-						};
-					}
-					previousOutput = getFinalOutput(result.messages);
-				}
-				const lastOut = getFinalOutput(results[results.length - 1]!.messages) || "(no output)";
-				return {
-					content: [{ type: "text", text: truncateModelOutput(lastOut) }],
-					details: makeDetails("chain")(results),
-				};
+			if (hasChain) {
+				return executeChain(currentState, chainSteps, resolvedChain, dispatchDefaults, runSignal, onUpdate);
 			}
-
-			if (parallelTasks.length > 0) {
-				const allResults: SingleResult[] = parallelTasks.map((t) => createResult(t.agent, t.task, "pending"));
-				const emitParallelUpdate = () => {
-					if (!onUpdate) return;
-					const running = allResults.filter((r) => r.status === "running").length;
-					const pending = allResults.filter((r) => r.status === "pending").length;
-					const done = allResults.length - running - pending;
-					try {
-						onUpdate({
-							content: [
-								{
-									type: "text",
-									text: `Parallel: ${done}/${allResults.length} done, ${running} running, ${pending} pending...`,
-								},
-							],
-							details: makeDetails("parallel")([...allResults]),
-						});
-					} catch {
-						/* ignore disposed UI callback during shutdown */
-					}
-				};
-				const concurrency = resolveParallelConcurrency(ctx.model?.provider, undefined, {
-					baseUrl: ctx.model?.baseUrl,
-					taskModels: resolvedTasks.map((r) => r.agent?.model),
-				});
-				const results = await mapWithConcurrencyLimit(parallelTasks, concurrency, async (t, index) => {
-					const result = await runSingleAgent(
-						pi,
-						dispatchDefaults,
-						resolvedTasks[index]!,
-						t.agent,
-						t.task,
-						undefined,
-						runSignal,
-						(partial) => {
-							if (partial.details?.results[0]) {
-								allResults[index] = partial.details.results[0];
-								emitParallelUpdate();
-							}
-						},
-						makeDetails("parallel"),
-						defaultRunOptions,
-					);
-					allResults[index] = result;
-					emitParallelUpdate();
-					return result;
-				});
-				const successCount = results.filter((r) => !isFailedResult(r)).length;
-				const perTaskBudget = Math.floor(PARALLEL_TOTAL_BUDGET_BYTES / results.length);
-				const summaries = results.map((r) => {
-					const status = isFailedResult(r) ? formatFailureStatus(r) : r.status;
-					return `### [${r.agent}] ${status}\n\n${truncateParallelOutput(getResultOutput(r), perTaskBudget)}`;
-				});
-				const details = makeDetails("parallel")(results);
-				return {
-					content: [
-						{
-							type: "text",
-							text: truncateModelOutput(
-								`Parallel: ${successCount}/${results.length} succeeded\n\n${summaries.join("\n\n---\n\n")}`,
-							),
-						},
-					],
-					details,
-					isError: details.isError ? true : undefined,
-				};
+			if (hasTasks) {
+				return executeParallel(currentState, parallelTasks, resolvedTasks, dispatchDefaults, ctx, runSignal, onUpdate);
 			}
-
-			const result = await runSingleAgent(
-				pi,
-				dispatchDefaults,
-				resolvedSingle!,
+			return executeSingle(
+				currentState,
 				params.agent!,
 				params.task!,
-				undefined,
+				resolvedSingle!,
+				dispatchDefaults,
 				runSignal,
 				onUpdate,
-				makeDetails("single"),
-				defaultRunOptions,
 			);
-			const failed = isFailedResult(result);
-			const text = failed
-				? `Agent ${formatFailureStatus(result)}: ${getResultOutput(result)}`
-				: getFinalOutput(result.messages) || "(no output)";
-			return {
-				content: [{ type: "text", text: truncateModelOutput(text) }],
-				details: makeDetails("single")([result]),
-				isError: failed ? true : undefined,
-			};
 		},
 
 		renderCall(args, theme, _context) {

@@ -2,6 +2,7 @@
  * Shared terminal sanitization and expand-hint helpers across personal Pi extensions.
  */
 
+import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { ToolRenderContext } from "@earendil-works/pi-coding-agent";
 
 const ANSI_OSC_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
@@ -19,4 +20,12 @@ export function sanitizeTerminalText(value: string, singleLine = false): string 
 export function formatExpandHint(context: ToolRenderContext | undefined): string {
 	const hint = context?.keyHint?.("app.tools.expand", "to expand");
 	return `(${hint || "ctrl+o to expand"})`;
+}
+
+export function toolError<T>(text: string, details: T): AgentToolResult<T> {
+	return {
+		content: [{ type: "text", text }],
+		details,
+		isError: true,
+	};
 }

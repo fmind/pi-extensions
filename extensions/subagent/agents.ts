@@ -139,6 +139,7 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 	} catch {
 		return agents;
 	}
+	entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
 	let scanned = 0;
 	for (const entry of entries) {

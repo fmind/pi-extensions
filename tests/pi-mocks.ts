@@ -32,6 +32,9 @@ export class Text {
 		this.paddingX = paddingX;
 		this.paddingY = paddingY;
 	}
+	setText(text) {
+		this.text = text;
+	}
 }
 export class Container {
 	constructor() {
@@ -123,8 +126,19 @@ export function parseFrontmatter(content) {
 }
 
 export function formatReadLineRange(offset, limit) {
-	if (typeof offset === "number" && typeof limit === "number") return ":" + offset + "-" + (offset + limit - 1);
-	if (typeof offset === "number") return ":" + offset + "-";
+	const parsePosInt = (v) => {
+		if (typeof v === "number" && Number.isFinite(v)) return v > 0 ? Math.trunc(v) : undefined;
+		if (typeof v === "string" && v.trim() !== "") {
+			const n = Number(v);
+			if (Number.isFinite(n) && n > 0) return Math.trunc(n);
+		}
+		return undefined;
+	};
+	const start = parsePosInt(offset);
+	const count = parsePosInt(limit);
+	if (start !== undefined && count !== undefined) return ":" + start + "-" + (start + count - 1);
+	if (start !== undefined) return ":" + start;
+	if (count !== undefined) return ":1-" + count;
 	return "";
 }
 
