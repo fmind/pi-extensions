@@ -2,13 +2,10 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import type * as https from "node:https";
 import { describe, it } from "node:test";
-import {
-	executeWebFetch,
-	fetchPinnedHttps,
-	htmlToReadableText,
-	isPrivateHost,
-	resolvePublicHttpsTarget,
-} from "../extensions/web-search/fetch.ts";
+import * as zlib from "node:zlib";
+import { executeWebFetch, fetchPinnedHttps } from "../extensions/web-search/fetch.ts";
+import { htmlToReadableText } from "../extensions/web-search/html.ts";
+import { isPrivateHost, resolvePublicHttpsTarget } from "../extensions/web-search/ssrf.ts";
 
 function makeMockRequest(
 	handler: (opts: https.RequestOptions) => {
@@ -122,17 +119,43 @@ describe("web-fetch SSRF, HTML, encoding, and pinning", () => {
 		}
 	});
 
-	it("strips repeated script/style/noscript blocks, comments, and avoids double unescaping", () => {
+	it("strips repeated script/style/noscript/svg/template blocks, handles quoted tags, and decodes entities once", () => {
 		const sample = [
 			"<h1>Title</h1>",
 			"<!-- <script>never closed comment -->",
+			'<div title="a > b">Quoted</div>',
+			"<svg><text>hidden svg</text></svg><svg /><p>Visible</p>",
+			'<svg class="icon" viewBox="0 0 24 24"/><p>AfterAttrSvg</p>',
+			"<svg width='16' height='16'/><svg disabled/><p>AfterBoolSvg</p>",
+			'<svg><svg class="icon"/></svg><p>AfterNestedSvg</p>',
+			"<svg data-url=https://example.com/><desc>url-slash hidden</desc></svg>",
+			'<svg width="0" height="0" / ><desc>ws-slash hidden</desc></svg>',
+			"<svg a= /><desc>eq-slash hidden</desc></svg>",
+			"<svg><svg><path/></svg><text>nested svg hidden</text></svg>",
+			"<template><template><p>inner</p></template><p>outer hidden</p></template>",
+			"<template><!-- </template> --><p>comment-bypass hidden</p></template>",
+			"<template><script></template></script>raw-in-template hidden</template>",
+			"<template></ template>ws-close hidden</template>",
+			"<svg></ svg>svg-ws-close hidden</svg>",
+			'<div a="" "><template><p class="a">quote-desync hidden</p></template>',
+			'<!a="><template><p class="a">bogus-bang hidden</p></template>',
+			"<!--><template><!-- --><p>empty-comment hidden</p></template>",
+			"<script><!--<script></script>-->double-esc hidden</script>",
+			'<script></script a=">end-quote hidden"></script>',
+			"<template/><p>non-void hidden</p></template>",
+			"<noscript/><p>noscript hidden</p></noscript>",
+			"<script src=https://cdn.example/>attr-slash hidden</script>",
+			"<a href=/wiki/O'Brien>OBrien</a><p>if x < 5, it's ok</p>",
 			"<script type='text/javascript'>for (let i = 0; i < 10; i++) { const x = '<div>'; }</script >",
 			"<style>.x > .y {}</style>",
 			"<noscript><p>hidden</p></noscript>",
-			"<p>A &amp;lt; B &amp; &quot;ok&quot;</p>",
+			"<p>A &amp;lt; B &amp;#39; &apos;ok&apos; &#39;x&#39; &#x27;y&#x27; &mdash; &#xD800;&#x00;&#9999999;&quot;z&quot;</p>",
 			"<script>x()</script><p>After</p><script>y()</script>",
 		].join("");
-		assert.equal(htmlToReadableText(sample), 'Title\nA &lt; B & "ok"\nAfter');
+		assert.equal(
+			htmlToReadableText(sample),
+			"Title\nQuoted\nVisible\nAfterAttrSvg\nAfterBoolSvg\nAfterNestedSvg\nOBrien if x < 5, it's ok\nA &lt; B &#39; 'ok' 'x' 'y' — \"z\"\nAfter",
+		);
 
 		const manyScripts = `${"<script>var a=1;</script>".repeat(500)}<p>keep</p>`;
 		assert.equal(htmlToReadableText(manyScripts), "keep");
@@ -140,7 +163,7 @@ describe("web-fetch SSRF, HTML, encoding, and pinning", () => {
 		assert.equal(htmlToReadableText(`${" ".repeat(10_000)}x${" ".repeat(10_000)}\n`), "x");
 	});
 
-	it("classifies blocked, dns_failed, and aborted target resolution separately and sends Accept-Encoding: identity", async () => {
+	it("classifies blocked, dns_failed, and aborted target resolution separately and sends Accept-Encoding: gzip, deflate, br", async () => {
 		const dualLookup = async () => [
 			{ address: "2606:4700:4700::1111", family: 6 },
 			{ address: "1.1.1.1", family: 4 },
@@ -200,11 +223,11 @@ describe("web-fetch SSRF, HTML, encoding, and pinning", () => {
 		);
 		assert.equal(fetched.body, "ok");
 		assert.equal(capturedAgent, false);
-		assert.equal(capturedAcceptEncoding, "identity");
+		assert.equal(capturedAcceptEncoding, "gzip, deflate, br");
 		assert.deepEqual(capturedAll, ok.targets);
 	});
 
-	it("follows validated redirects, distinguishes DNS/abort redirect errors, and rejects compressed or binary bodies", async () => {
+	it("follows validated redirects, decompresses gzip/deflate/br, caps bombs, and rejects unsupported encodings or binary bodies", async () => {
 		const publicLookup = async (host: string) => {
 			if (host === "evil-rebind.example") return [{ address: "127.0.0.1", family: 4 }];
 			if (host === "missing.example") throw new Error("ENOTFOUND");
@@ -226,8 +249,23 @@ describe("web-fetch SSRF, HTML, encoding, and pinning", () => {
 		assert.equal(ok.isError, undefined);
 		assert.equal(ok.details?.url, "https://docs.example/final?page=1");
 		assert.equal(ok.details?.truncated, true);
+		assert.deepEqual(ok.structuredContent, ok.details);
 		assert.doesNotMatch(ok.content[0]?.text ?? "", /alert\(1\)|\x1b|\u202e/);
 		assert.match(ok.content[0]?.text ?? "", /\[truncated at 1000 chars\]/);
+
+		// UTF-16 surrogate pair at maxChars boundary is not split
+		const surrogate = await executeWebFetch("https://docs.example/emoji-chars", 1000, undefined, {
+			lookupFn: publicLookup as any,
+			requestFn: makeMockRequest(() => ({
+				status: 200,
+				headers: { "content-type": "text/plain" },
+				body: `${"a".repeat(999)}🚀`,
+			})),
+		});
+		assert.equal(surrogate.isError, undefined);
+		const surrogateBody = (surrogate.structuredContent as any).body.split("\n\n[truncated at 1000 chars]")[0];
+		assert.equal(surrogateBody.length, 999);
+		assert.equal(surrogateBody.charCodeAt(surrogateBody.length - 1) >= 0xd800, false);
 
 		// Allowed structured content types pass
 		for (const ct of ["application/json", "application/atom+xml; charset=utf-8", "application/yaml"]) {
@@ -238,17 +276,93 @@ describe("web-fetch SSRF, HTML, encoding, and pinning", () => {
 			assert.equal(res.isError, undefined, `expected allowed content-type: ${ct}`);
 		}
 
-		// Compressed response rejected
-		const gzip = await executeWebFetch("https://docs.example/gz", undefined, undefined, {
+		// Supported compressed encodings (gzip, deflate, br) decompress cleanly
+		const compressedCases: Array<[string, Buffer]> = [
+			["gzip", zlib.gzipSync("hello gzip")],
+			["deflate", zlib.deflateSync("hello deflate")],
+			["br", zlib.brotliCompressSync("hello br")],
+		];
+		for (const [enc, payload] of compressedCases) {
+			const res = await executeWebFetch(`https://docs.example/${enc}`, undefined, undefined, {
+				lookupFn: publicLookup as any,
+				requestFn: makeMockRequest(() => ({
+					status: 200,
+					headers: { "content-type": "text/plain", "content-encoding": enc },
+					body: payload,
+				})),
+			});
+			assert.equal(res.isError, undefined, `expected ${enc} to succeed`);
+			assert.equal((res.structuredContent as any).body, `hello ${enc}`);
+		}
+
+		// Zip-bomb decompressed cap and compressed wire-size cap truncate safely
+		const bomb = await executeWebFetch("https://docs.example/bomb", undefined, undefined, {
 			lookupFn: publicLookup as any,
+			maxBytes: 100,
 			requestFn: makeMockRequest(() => ({
 				status: 200,
 				headers: { "content-type": "text/plain", "content-encoding": "gzip" },
-				body: Buffer.from([0x1f, 0x8b, 0x08]),
+				body: zlib.gzipSync("A".repeat(10_000)),
 			})),
 		});
-		assert.equal(gzip.isError, true);
-		assert.equal(gzip.details?.error, "unsupported_encoding");
+		assert.equal(bomb.isError, undefined);
+		assert.equal(bomb.details?.truncated, true);
+		assert.match(bomb.content[0]?.text ?? "", /\[truncated at 100 bytes\]/);
+
+		const bigText = Buffer.from(Array.from({ length: 4000 }, (_, i) => `${i}:line\n`).join(""));
+		const bigWireCases: Array<[string, Buffer]> = [
+			["gzip", zlib.gzipSync(bigText)],
+			["deflate", zlib.deflateSync(bigText)],
+			["br", zlib.brotliCompressSync(bigText)],
+		];
+		for (const [enc, payload] of bigWireCases) {
+			assert.ok(payload.byteLength > 64, `expected ${enc} payload > 64B`);
+			const bigWire = await executeWebFetch(`https://docs.example/bigwire-${enc}`, undefined, undefined, {
+				lookupFn: publicLookup as any,
+				maxBytes: 64,
+				requestFn: makeMockRequest(() => ({
+					status: 200,
+					headers: { "content-type": "text/plain", "content-encoding": enc },
+					body: payload,
+				})),
+			});
+			assert.equal(bigWire.isError, undefined, `expected wire-truncated ${enc} to succeed`);
+			assert.equal(bigWire.details?.truncated, true);
+			if (enc !== "br") {
+				assert.match((bigWire.structuredContent as any).body, /^0:line/);
+			}
+		}
+
+		// Corrupt compressed streams fail closed both below and above maxBytes
+		for (const enc of ["gzip", "deflate", "br"]) {
+			for (const size of [32, 256]) {
+				const corrupt = await executeWebFetch(`https://docs.example/corrupt-${enc}-${size}`, undefined, undefined, {
+					lookupFn: publicLookup as any,
+					maxBytes: 64,
+					requestFn: makeMockRequest(() => ({
+						status: 200,
+						headers: { "content-type": "text/plain", "content-encoding": enc },
+						body: Buffer.from("A".repeat(size)),
+					})),
+				});
+				assert.equal(corrupt.isError, true, `expected corrupt ${enc} (${size}B) to fail`);
+				assert.equal(corrupt.details?.error, "fetch_failed");
+			}
+		}
+
+		// Stacked and unknown Content-Encodings fail closed
+		for (const enc of ["gzip, br", "zstd"]) {
+			const unsupported = await executeWebFetch("https://docs.example/enc", undefined, undefined, {
+				lookupFn: publicLookup as any,
+				requestFn: makeMockRequest(() => ({
+					status: 200,
+					headers: { "content-type": "text/plain", "content-encoding": enc },
+					body: Buffer.from([0x1f, 0x8b, 0x08]),
+				})),
+			});
+			assert.equal(unsupported.isError, true, `expected ${enc} to be rejected`);
+			assert.equal(unsupported.details?.error, "unsupported_encoding");
+		}
 
 		// Binary content types rejected
 		for (const ct of ["application/pdf", "image/png"]) {
@@ -423,5 +537,44 @@ describe("web-fetch SSRF, HTML, encoding, and pinning", () => {
 		);
 		assert.equal(truncated.body, "012345");
 		assert.equal(truncated.truncated, true);
+
+		// HTTP 503 with mid-body close preserves status 503 instead of failing as fetch_failed
+		const errorCloseRequest = ((_opts: https.RequestOptions, onRes?: (res: https.IncomingMessage) => void) => {
+			const req = new EventEmitter() as any;
+			req.end = () => {
+				const res = new EventEmitter() as any;
+				res.statusCode = 503;
+				res.headers = { "content-type": "text/html" };
+				res.complete = false;
+				res.destroy = () => {
+					res.emit("close");
+					return res;
+				};
+				onRes?.(res);
+			};
+			return req;
+		}) as unknown as typeof https.request;
+
+		const unavailable = await executeWebFetch("https://1.1.1.1/down", undefined, undefined, {
+			requestFn: errorCloseRequest,
+		});
+		assert.equal(unavailable.isError, true);
+		assert.equal(unavailable.details?.status, 503);
+
+		// Mid-transfer AbortSignal settles to fetch_failed error
+		const midAbort = new AbortController();
+		const abortRequest = ((opts: https.RequestOptions) => {
+			const req = new EventEmitter() as any;
+			req.end = () => {
+				opts.signal?.addEventListener("abort", () => req.emit("error", new Error("aborted")), { once: true });
+				setTimeout(() => midAbort.abort(), 10);
+			};
+			return req;
+		}) as unknown as typeof https.request;
+		const midAbortRes = await executeWebFetch("https://1.1.1.1/slow", undefined, midAbort.signal, {
+			requestFn: abortRequest,
+		});
+		assert.equal(midAbortRes.isError, true);
+		assert.equal(midAbortRes.details?.error, "fetch_failed");
 	});
 });

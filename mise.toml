@@ -44,7 +44,7 @@ run = [{ task = "check" }, { task = "test" }]
 
 [tasks.check]
 description = "Run all offline static checks in parallel"
-depends = ["check:actions", "check:format", "check:leaks", "check:links", "check:tasks", "check:ts"]
+depends = ["check:actions", "check:format", "check:leaks", "check:links", "check:pi", "check:tasks", "check:ts"]
 
 [tasks."check:actions"]
 description = "Lint GitHub Actions workflows and Dependabot config offline (arbitre + shellcheck)"
@@ -65,6 +65,11 @@ run = [
 [tasks."check:links"]
 description = "Verify local Markdown links and fragments offline (lychee)"
 run = "lychee --offline --include-fragments --no-progress --extensions md ."
+
+[tasks."check:pi"]
+description = "Verify Pi loads the package extensions offline with zero stderr errors"
+env = { PI_SKIP_VERSION_CHECK = "1" }
+run = 'err="$(pi --offline --no-extensions --no-skills --no-prompt-templates --no-themes --no-session --no-mcp --no-approve -e . --help 2>&1 >/dev/null)" && [ -z "$err" ] || { printf "%s\n" "$err" >&2; exit 1; }'
 
 [tasks."check:tasks"]
 description = "Validate repository task, lockfile, and Git hook definitions"

@@ -7,13 +7,13 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import {
-	type ExtensionTheme,
 	formatReadLineRange,
 	getMarkdownTheme,
+	type Theme,
 	type ToolRenderContext,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
-import { formatExpandHint, sanitizeTerminalText } from "../shared.ts";
+import { formatErrorPreview, formatExpandHint, sanitizeTerminalText, sliceSafe } from "../shared.ts";
 import type { AgentScope } from "./agents.ts";
 import {
 	formatFailureStatus,
@@ -27,10 +27,9 @@ import {
 
 const COLLAPSED_ITEM_COUNT = 10;
 const COLLAPSED_MULTI_ITEM_COUNT = 5;
-const MAX_COLLAPSED_ERROR_CHARS = 120;
 
 type DisplayItem = { type: "text"; text: string } | { type: "toolCall"; name: string; args: Record<string, any> };
-type RenderTheme = Pick<ExtensionTheme, "fg" | "bold">;
+type RenderTheme = Pick<Theme, "fg" | "bold">;
 
 interface SubagentCallArgs {
 	agent?: unknown;
@@ -48,13 +47,24 @@ function safeLine(value: unknown, fallback = ""): string {
 	return sanitizeTerminalText(asString(value), true) || fallback;
 }
 
-function formatCollapsedError(summary: string): { preview: string; clipped: boolean } {
-	const clean = sanitizeTerminalText(summary);
-	const firstLine = clean.split("\n")[0]?.trim() ?? "";
-	const clipped = clean.includes("\n") || firstLine.length > MAX_COLLAPSED_ERROR_CHARS;
-	const preview =
-		firstLine.length > MAX_COLLAPSED_ERROR_CHARS ? `${firstLine.slice(0, MAX_COLLAPSED_ERROR_CHARS)}...` : firstLine;
-	return { preview: preview || "(no output)", clipped };
+function renderText(lastComponent: unknown, text: string): Text {
+	if (lastComponent instanceof Text && typeof lastComponent.setText === "function") {
+		lastComponent.setText(text);
+		return lastComponent;
+	}
+	return new Text(text, 0, 0);
+}
+
+function formatDuration(durationMs: number | undefined): string {
+	if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) return "";
+	if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
+	return `${(durationMs / 1000).toFixed(1)}s`;
+}
+
+function appendDuration(usageStr: string, durationMs: number | undefined): string {
+	const duration = formatDuration(durationMs);
+	if (!duration) return usageStr;
+	return usageStr ? `${usageStr} ${duration}` : duration;
 }
 
 function formatTokens(count: number): string {
@@ -103,7 +113,7 @@ export function formatToolCall(
 	switch (toolName) {
 		case "bash": {
 			const command = safeLine(safeArgs.command, "...");
-			const preview = command.length > 60 ? `${command.slice(0, 60)}...` : command;
+			const preview = command.length > 60 ? `${sliceSafe(command, 60)}...` : command;
 			return themeFg("muted", "$ ") + themeFg("toolOutput", preview);
 		}
 		case "read": {
@@ -149,7 +159,7 @@ export function formatToolCall(
 					argsStr = "{...}";
 				}
 			}
-			const preview = argsStr.length > 50 ? `${argsStr.slice(0, 50)}...` : argsStr;
+			const preview = argsStr.length > 50 ? `${sliceSafe(argsStr, 50)}...` : argsStr;
 			return themeFg("accent", sanitizeTerminalText(toolName, true)) + themeFg("dim", ` ${preview}`);
 		}
 	}
@@ -188,11 +198,12 @@ function resultIcon(child: SingleResult, theme: RenderTheme): string {
 	return theme.fg("success", "✓");
 }
 
-function renderFallback(result: AgentToolResult<any>, theme: RenderTheme): Text {
+function renderFallback(result: AgentToolResult<any>, theme: RenderTheme, context?: ToolRenderContext): Text {
 	const first = result.content[0];
 	const text = first?.type === "text" && typeof first.text === "string" ? sanitizeTerminalText(first.text) : "";
 	const body = text || "(no output)";
-	return new Text(result.isError ? theme.fg("error", body) : body, 0, 0);
+	const isError = Boolean(context?.isError || result.isError);
+	return renderText(context?.lastComponent, isError ? theme.fg("error", body) : body);
 }
 
 function renderDisplayItems(
@@ -249,6 +260,7 @@ function renderExpandedMulti(
 	results: SingleResult[],
 	heading: (r: SingleResult) => string,
 	theme: RenderTheme,
+	durationMs?: number,
 ): Container {
 	const mdTheme = getMarkdownTheme();
 	const container = new Container();
@@ -270,7 +282,7 @@ function renderExpandedMulti(
 		if (usageStr) container.addChild(new Text(theme.fg("dim", usageStr), 0, 0));
 	}
 
-	const totalUsage = formatUsageStats(aggregateUsage(results));
+	const totalUsage = appendDuration(formatUsageStats(aggregateUsage(results)), durationMs);
 	if (totalUsage) {
 		container.addChild(new Spacer(1));
 		container.addChild(new Text(theme.fg("dim", `Total: ${totalUsage}`), 0, 0));
@@ -282,7 +294,7 @@ function renderCollapsedMulti(
 	headerLine: string,
 	results: SingleResult[],
 	heading: (r: SingleResult) => string,
-	options: { expanded: boolean; showUsage: boolean; expandHint?: string },
+	options: { expanded: boolean; showUsage: boolean; expandHint?: string; lastComponent?: unknown; durationMs?: number },
 	theme: RenderTheme,
 ): Text {
 	let text = headerLine;
@@ -292,21 +304,21 @@ function renderCollapsedMulti(
 		text += `\n\n${heading(r)}`;
 		if (displayItems.length > 0) {
 			text += `\n${renderDisplayItems(displayItems, options.expanded, theme, COLLAPSED_MULTI_ITEM_COUNT).text}`;
-			if (failed) text += `\n${theme.fg("error", formatCollapsedError(getFailureSummary(r)).preview)}`;
+			if (failed) text += `\n${theme.fg("error", formatErrorPreview(getFailureSummary(r)).preview)}`;
 		} else {
 			let summary = "(no output)";
 			if (r.status === "pending") summary = "(pending...)";
 			else if (r.status === "running") summary = "(running...)";
-			else if (failed) summary = formatCollapsedError(getFailureSummary(r)).preview;
+			else if (failed) summary = formatErrorPreview(getFailureSummary(r)).preview;
 			text += `\n${theme.fg(failed ? "error" : "muted", summary)}`;
 		}
 	}
 	if (options.showUsage) {
-		const usageStr = formatUsageStats(aggregateUsage(results));
+		const usageStr = appendDuration(formatUsageStats(aggregateUsage(results)), options.durationMs);
 		if (usageStr) text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
 	}
 	if (options.expandHint) text += `\n${theme.fg("muted", options.expandHint)}`;
-	return new Text(text, 0, 0);
+	return renderText(options.lastComponent, text);
 }
 
 function renderCallPreviewList(
@@ -315,6 +327,7 @@ function renderCallPreviewList(
 	scope: string,
 	numbered: boolean,
 	theme: RenderTheme,
+	lastComponent?: unknown,
 ): Text {
 	let text =
 		theme.fg("toolTitle", theme.bold("subagent ")) + theme.fg("accent", modeLabel) + theme.fg("muted", ` [${scope}]`);
@@ -322,29 +335,47 @@ function renderCallPreviewList(
 		const item = items[i];
 		const rawTask = safeLine(item?.task);
 		const cleanTask = numbered ? rawTask.replace(/\{previous\}/g, "").trim() : rawTask;
-		const preview = cleanTask.length > 40 ? `${cleanTask.slice(0, 40)}...` : cleanTask;
+		const preview = cleanTask.length > 40 ? `${sliceSafe(cleanTask, 40)}...` : cleanTask;
 		const prefix = numbered ? `${theme.fg("muted", `${i + 1}.`)} ` : "";
 		text += `\n  ${prefix}${theme.fg("accent", safeLine(item?.agent, "..."))}${theme.fg("dim", ` ${preview}`)}`;
 	}
 	if (items.length > 3) text += `\n  ${theme.fg("muted", `... +${items.length - 3} more`)}`;
-	return new Text(text, 0, 0);
+	return renderText(lastComponent, text);
 }
 
-export function renderSubagentCall(args: SubagentCallArgs | undefined, theme: RenderTheme): Text {
+export function renderSubagentCall(
+	args: SubagentCallArgs | undefined,
+	theme: RenderTheme,
+	context?: ToolRenderContext,
+): Text {
 	const safeArgs = args && typeof args === "object" ? args : {};
 	const scope = safeLine(safeArgs.agentScope, "user");
 	if (Array.isArray(safeArgs.chain) && safeArgs.chain.length > 0) {
-		return renderCallPreviewList(`chain (${safeArgs.chain.length} steps)`, safeArgs.chain, scope, true, theme);
+		return renderCallPreviewList(
+			`chain (${safeArgs.chain.length} steps)`,
+			safeArgs.chain,
+			scope,
+			true,
+			theme,
+			context?.lastComponent,
+		);
 	}
 	if (Array.isArray(safeArgs.tasks) && safeArgs.tasks.length > 0) {
-		return renderCallPreviewList(`parallel (${safeArgs.tasks.length} tasks)`, safeArgs.tasks, scope, false, theme);
+		return renderCallPreviewList(
+			`parallel (${safeArgs.tasks.length} tasks)`,
+			safeArgs.tasks,
+			scope,
+			false,
+			theme,
+			context?.lastComponent,
+		);
 	}
 	const agentName = safeLine(safeArgs.agent, "...");
 	const task = safeLine(safeArgs.task);
-	const preview = task ? (task.length > 60 ? `${task.slice(0, 60)}...` : task) : "...";
+	const preview = task ? (task.length > 60 ? `${sliceSafe(task, 60)}...` : task) : "...";
 	const header =
 		theme.fg("toolTitle", theme.bold("subagent ")) + theme.fg("accent", agentName) + theme.fg("muted", ` [${scope}]`);
-	return new Text(`${header}\n  ${theme.fg("dim", preview)}`, 0, 0);
+	return renderText(context?.lastComponent, `${header}\n  ${theme.fg("dim", preview)}`);
 }
 
 export function renderSubagentResult(
@@ -354,7 +385,7 @@ export function renderSubagentResult(
 	context?: ToolRenderContext,
 ): Text | Container {
 	const details = result.details as SubagentDetails | undefined;
-	if (!details || details.results.length === 0) return renderFallback(result, theme);
+	if (!details || details.results.length === 0) return renderFallback(result, theme, context);
 
 	const expandHint = formatExpandHint(context);
 
@@ -388,7 +419,7 @@ export function renderSubagentResult(
 					container.addChild(new Markdown(finalOutput, 0, 0, getMarkdownTheme()));
 				}
 			}
-			const usageStr = formatUsageStats(r.usage, r.model);
+			const usageStr = appendDuration(formatUsageStats(r.usage, r.model), isRunning ? undefined : context?.durationMs);
 			if (usageStr) {
 				container.addChild(new Spacer(1));
 				container.addChild(new Text(theme.fg("dim", usageStr), 0, 0));
@@ -399,7 +430,7 @@ export function renderSubagentResult(
 		let text = header;
 		let showExpandHint = false;
 		if (isError) {
-			const { preview, clipped } = formatCollapsedError(getFailureSummary(r));
+			const { preview, clipped } = formatErrorPreview(getFailureSummary(r));
 			text += `\n${theme.fg("error", preview)}`;
 			showExpandHint =
 				clipped || displayItems.length > 0 || Boolean(r.stderr.trim() || r.errorMessage || r.terminationSignal);
@@ -413,9 +444,9 @@ export function renderSubagentResult(
 			showExpandHint = rendered.clipped;
 		}
 		if (showExpandHint) text += `\n${theme.fg("muted", expandHint)}`;
-		const usageStr = formatUsageStats(r.usage, r.model);
+		const usageStr = appendDuration(formatUsageStats(r.usage, r.model), isRunning ? undefined : context?.durationMs);
 		if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
-		return new Text(text, 0, 0);
+		return renderText(context?.lastComponent, text);
 	}
 
 	if (details.mode === "chain") {
@@ -428,12 +459,20 @@ export function renderSubagentResult(
 		const heading = (r: SingleResult) =>
 			`${theme.fg("muted", `─── Step ${r.step}: `) + theme.fg("accent", sanitizeTerminalText(r.agent, true))} ${resultIcon(r, theme)}`;
 
-		if (expanded) return renderExpandedMulti(headerLine, details.results, heading, theme);
+		if (expanded && !hasActive) {
+			return renderExpandedMulti(headerLine, details.results, heading, theme, context?.durationMs);
+		}
 		return renderCollapsedMulti(
 			headerLine,
 			details.results,
 			heading,
-			{ expanded: false, showUsage: true, expandHint },
+			{
+				expanded,
+				showUsage: !hasActive,
+				expandHint: expanded ? undefined : expandHint,
+				lastComponent: context?.lastComponent,
+				durationMs: hasActive ? undefined : context?.durationMs,
+			},
 			theme,
 		);
 	}
@@ -455,15 +494,23 @@ export function renderSubagentResult(
 		const heading = (r: SingleResult) =>
 			`${theme.fg("muted", "─── ") + theme.fg("accent", sanitizeTerminalText(r.agent, true))} ${resultIcon(r, theme)}`;
 
-		if (expanded && !isRunning) return renderExpandedMulti(headerLine, details.results, heading, theme);
+		if (expanded && !isRunning) {
+			return renderExpandedMulti(headerLine, details.results, heading, theme, context?.durationMs);
+		}
 		return renderCollapsedMulti(
 			headerLine,
 			details.results,
 			heading,
-			{ expanded, showUsage: !isRunning, expandHint: expanded ? undefined : expandHint },
+			{
+				expanded,
+				showUsage: !isRunning,
+				expandHint: expanded ? undefined : expandHint,
+				lastComponent: context?.lastComponent,
+				durationMs: isRunning ? undefined : context?.durationMs,
+			},
 			theme,
 		);
 	}
 
-	return renderFallback(result, theme);
+	return renderFallback(result, theme, context);
 }

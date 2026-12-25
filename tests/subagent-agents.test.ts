@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { BUILTIN_USER_AGENTS, discoverAgents, resolveAgent } from "../extensions/subagent/agents.ts";
+import { BUILTIN_USER_AGENTS, discoverAgents, isAgentScope, resolveAgent } from "../extensions/subagent/agents.ts";
 import { withEnv } from "./helpers.ts";
 
 describe("subagent discovery and validation", () => {
@@ -53,6 +53,12 @@ describe("subagent discovery and validation", () => {
 					["legit"],
 				);
 				assert.ok(linked.agents[0]?.contentSha256 && linked.agents[0]?.realPath);
+				assert.equal(isAgentScope("user"), true);
+				assert.equal(isAgentScope("project"), true);
+				assert.equal(isAgentScope("both"), true);
+				assert.equal(isAgentScope("invalid"), false);
+				assert.equal(isAgentScope(42), false);
+				assert.equal(isAgentScope(null), false);
 				assert.deepEqual(discoverAgents(repoLink, "invalid" as any).agents, []);
 
 				const builtinResearch = BUILTIN_USER_AGENTS.find((a) => a.name === "research");
@@ -145,7 +151,7 @@ describe("subagent discovery and validation", () => {
 		}
 	});
 
-	it("loads supagents-style multiline YAML descriptions, block-list tools, and bare model null", async () => {
+	it("loads supagents-style YAML, allows @-containing model IDs, and skips SHA-256 hashing for user agents", async () => {
 		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-yaml-test-"));
 		try {
 			const userAgents = path.join(tmp, "agents");
@@ -167,18 +173,45 @@ describe("subagent discovery and validation", () => {
 				].join("\n"),
 			);
 			fs.writeFileSync(
+				path.join(userAgents, "cf-worker.md"),
+				"---\nname: cf-worker\ndescription: cf\nmodel: cloudflare-workers-ai/@cf/zai-org/glm-5.3\n---\nbody\n",
+			);
+			fs.writeFileSync(
+				path.join(userAgents, "vertex-claude.md"),
+				"---\nname: vertex-claude\ndescription: vertex\nmodel: google-vertex/claude-sonnet-4@20250514\n---\nbody\n",
+			);
+			fs.writeFileSync(
 				path.join(userAgents, "bad-bool-model.md"),
 				"---\nname: bad-bool-model\ndescription: invalid\nmodel: true\n---\nbody\n",
+			);
+			fs.writeFileSync(
+				path.join(userAgents, "bad-flag-model.md"),
+				"---\nname: bad-flag-model\ndescription: invalid\nmodel: -ne\n---\nbody\n",
+			);
+			fs.writeFileSync(
+				path.join(userAgents, "bad-at-model.md"),
+				"---\nname: bad-at-model\ndescription: invalid\nmodel: @/tmp/model\n---\nbody\n",
 			);
 			await withEnv({ PI_CODING_AGENT_DIR: tmp }, () => {
 				const discovered = discoverAgents(tmp, "user").agents;
 				const loaded = discovered.find((a) => a.name === "supagent-reviewer");
 				assert.ok(loaded, "expected supagents-style agent with bare model: null to load");
 				assert.equal(loaded.model, undefined);
+				assert.equal(loaded.contentSha256, undefined);
 				assert.deepEqual(loaded.tools, ["read", "grep"]);
 				assert.match(loaded.description, /failure-mode hazards/);
 				assert.equal(
-					discovered.some((a) => a.name === "bad-bool-model"),
+					discovered.find((a) => a.name === "cf-worker")?.model,
+					"cloudflare-workers-ai/@cf/zai-org/glm-5.3",
+				);
+				assert.equal(
+					discovered.find((a) => a.name === "vertex-claude")?.model,
+					"google-vertex/claude-sonnet-4@20250514",
+				);
+				assert.equal(
+					discovered.some(
+						(a) => a.name === "bad-bool-model" || a.name === "bad-flag-model" || a.name === "bad-at-model",
+					),
 					false,
 				);
 			});

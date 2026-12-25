@@ -5,22 +5,16 @@
  * context window. Supports single, parallel, and chain modes over JSON mode output.
  */
 
-import * as path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { StringEnum } from "@earendil-works/pi-ai";
-import {
-	CONFIG_DIR_NAME,
-	type ExtensionAPI,
-	type ExtensionContext,
-	getAgentDir,
-} from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { sanitizeTerminalText, toolError } from "../shared.ts";
 import {
 	type AgentConfig,
 	type AgentDiscoveryResult,
-	type AgentScope,
 	discoverAgents,
+	isAgentScope,
 	type ResolvedAgent,
 	resolveAgent,
 } from "./agents.ts";
@@ -46,7 +40,8 @@ import {
 
 const PARALLEL_TOTAL_BUDGET_BYTES = 48 * 1024;
 const DEFAULT_SHUTDOWN_GRACE_MS = 1_500;
-const VALID_SCOPES = new Set<AgentScope>(["user", "project", "both"]);
+const MAX_PROMPT_USER_AGENTS = 24;
+const PREVIOUS_PLACEHOLDER = "{previous}";
 
 type TaskInput = { agent: string; task: string; cwd?: string };
 type SubagentUpdateFn = ((partial: AgentToolResult<SubagentDetails>) => void) | undefined;
@@ -209,8 +204,11 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 		for (let i = 0; i < chainSteps.length; i++) {
 			const step = chainSteps[i]!;
 			const safePrevious = truncateChainPrevious(previousOutput);
-			const expandedTask = step.task.replace(/\{previous\}/g, () => safePrevious);
-			if (Buffer.byteLength(expandedTask, "utf8") > MAX_CHAIN_TASK_BYTES) {
+			const placeholderCount = step.task.match(/\{previous\}/g)?.length ?? 0;
+			const expandedBytes =
+				Buffer.byteLength(step.task, "utf8") +
+				placeholderCount * (Buffer.byteLength(safePrevious, "utf8") - PREVIOUS_PLACEHOLDER.length);
+			if (expandedBytes > MAX_CHAIN_TASK_BYTES) {
 				const failed = createResult(step.agent, step.task, "failed", {
 					step: i + 1,
 					errorMessage: `Chain step ${i + 1} expanded task exceeds ${MAX_CHAIN_TASK_BYTES} bytes.`,
@@ -221,6 +219,7 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 					makeDetails("chain", results),
 				);
 			}
+			const expandedTask = placeholderCount > 0 ? step.task.replace(/\{previous\}/g, () => safePrevious) : step.task;
 			const onProgress = onUpdate
 				? (current: SingleResult) => {
 						onUpdate({
@@ -358,21 +357,84 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 		return failed ? toolError(text, details) : { content: [{ type: "text", text }], details };
 	}
 
-	const userAgentsDir = path.join(getAgentDir(), "agents");
-	const customUserAgents = discoverAgents(process.cwd(), "user")
-		.agents.filter((a) => !a.filePath.startsWith("<builtin:"))
-		.map((a) => a.name);
-	const userAgentsClause =
-		customUserAgents.length > 0
-			? `plus user agents in ${userAgentsDir} (${customUserAgents.slice(0, 10).join(", ")}${customUserAgents.length > 10 ? `, +${customUserAgents.length - 10} more` : ""}).`
-			: `plus any user agents in ${userAgentsDir}.`;
+	pi.on("before_agent_start", (event, ctx) => {
+		const opts = event.systemPromptOptions;
+		if (!opts?.sections) return;
+		if (!opts.selectedTools?.includes("subagent")) {
+			delete opts.sections.subagents;
+			return;
+		}
+		const customAgents = discoverAgents(ctx.cwd, "user").agents.filter((a) => !a.filePath.startsWith("<builtin:"));
+		if (customAgents.length === 0) {
+			delete opts.sections.subagents;
+			return;
+		}
+		const lines = customAgents.slice(0, MAX_PROMPT_USER_AGENTS).map((a) => {
+			const name = sanitizeTerminalText(a.name, true);
+			const desc = sanitizeTerminalText(a.description, true);
+			const tools = a.tools?.length ? a.tools.join(", ") : "default";
+			const model = a.model ? `; model: ${sanitizeTerminalText(a.model, true)}` : "";
+			return `- ${name}: ${desc} (tools: ${tools}${model})`;
+		});
+		if (customAgents.length > MAX_PROMPT_USER_AGENTS) {
+			lines.push(`- (+${customAgents.length - MAX_PROMPT_USER_AGENTS} more user agents in ${CONFIG_DIR_NAME}/agents)`);
+		}
+		opts.sections.subagents = ["Available user subagents (invoke with the `subagent` tool):", ...lines].join("\n");
+	});
+
+	pi.registerCommand?.("agents", {
+		description: "List discovered subagents (built-in, user, and project)",
+		getArgumentCompletions(prefix) {
+			const normalized = prefix.trim().toLowerCase();
+			const items = (["user", "project", "both"] as const)
+				.filter((scope) => scope.startsWith(normalized))
+				.map((scope) => ({ value: scope, label: scope }));
+			return items.length > 0 ? items : null;
+		},
+		handler(args, ctx) {
+			const scope = args.trim() || "both";
+			if (!isAgentScope(scope)) {
+				ctx.ui.notify("Usage: /agents [user|project|both]", "warning");
+				return;
+			}
+			const userAgents = scope !== "project" ? discoverAgents(ctx.cwd, "user").agents : [];
+			const projectAgents = scope !== "user" ? discoverAgents(ctx.cwd, "project").agents : [];
+			const userNames = new Set(
+				(scope === "project" ? discoverAgents(ctx.cwd, "user").agents : userAgents).map((a) => a.name),
+			);
+			const formatLine = (agent: AgentConfig, tags: string[]): string => {
+				const toolsLabel = agent.tools?.length ? sanitizeTerminalText(agent.tools.join(", "), true) : "default";
+				const modelClause = agent.model ? ` [model: ${sanitizeTerminalText(agent.model, true)}]` : "";
+				return `- ${sanitizeTerminalText(agent.name, true)} (${tags.join(", ")}): ${toolsLabel}${modelClause}`;
+			};
+			const lines: string[] = [];
+			for (const agent of userAgents) {
+				lines.push(formatLine(agent, [agent.filePath.startsWith("<builtin:") ? "builtin" : "user"]));
+			}
+			for (const agent of projectAgents) {
+				const tags = ["project"];
+				if (
+					agent.realPath &&
+					agent.contentSha256 &&
+					approvedProjectAgents.get(agent.realPath) === agent.contentSha256
+				) {
+					tags.push("approved");
+				}
+				if (userNames.has(agent.name)) {
+					tags.push("shadows user");
+				}
+				lines.push(formatLine(agent, tags));
+			}
+			ctx.ui.notify(lines.length > 0 ? lines.join("\n") : `No subagents found for scope: ${scope}.`, "info");
+		},
+	});
 
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
 		description: [
 			"Delegate tasks to specialized subagents with isolated context.",
-			`Built-in agents: research (read-only codebase) and worker (scoped edits/tests), ${userAgentsClause}`,
+			`Built-in agents: research (read-only codebase) and worker (scoped edits/tests), plus any user agents in ${CONFIG_DIR_NAME}/agents.`,
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
 			`Default agent scope is "user". To include project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
 		].join(" "),
@@ -387,13 +449,13 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const rawScope = params.agentScope ?? "user";
-			if (typeof rawScope !== "string" || !VALID_SCOPES.has(rawScope as AgentScope)) {
+			if (!isAgentScope(rawScope)) {
 				return toolError(
 					`Invalid agentScope: ${String(rawScope)}. Expected "user", "project", or "both".`,
 					makeDetails("single", []),
 				);
 			}
-			const agentScope = rawScope as AgentScope;
+			const agentScope = rawScope;
 			const currentState = sessionState;
 			const runSignal = signal ? AbortSignal.any([signal, currentState.abort.signal]) : currentState.abort.signal;
 			const dispatchDefaults: DispatchDefaults = {
@@ -468,8 +530,8 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 			);
 		},
 
-		renderCall(args, theme, _context) {
-			return renderSubagentCall(args, theme);
+		renderCall(args, theme, context) {
+			return renderSubagentCall(args, theme, context);
 		},
 
 		renderResult(result, { expanded }, theme, context) {

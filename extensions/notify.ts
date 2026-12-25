@@ -6,13 +6,21 @@
  * without duplicate popups). Sanitizes text to block terminal escape injection.
  */
 
+import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { sanitizeTerminalText } from "./shared.ts";
+import { sanitizeTerminalText, sliceSafe } from "./shared.ts";
 
 const MAX_NOTIFY_LEN = 120;
 
 export function sanitizeNotifyText(value: string): string {
-	return sanitizeTerminalText(value, true).replace(/[;:]/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_NOTIFY_LEN);
+	const cleaned = sanitizeTerminalText(value, true).replace(/;/g, " ").replace(/\s+/g, " ").trim();
+	return sliceSafe(cleaned, MAX_NOTIFY_LEN).trim();
+}
+
+function formatNotifyTitle(pi: ExtensionAPI, cwd: string): string {
+	const rawLabel = pi.getSessionName?.() || path.basename(cwd);
+	const safeLabel = sliceSafe(sanitizeNotifyText(rawLabel), MAX_NOTIFY_LEN - 5).trim();
+	return safeLabel ? `Pi (${safeLabel})` : "Pi";
 }
 
 function sendNotification(title: string, body: string): void {
@@ -31,12 +39,12 @@ function sendNotification(title: string, body: string): void {
 export default function (pi: ExtensionAPI) {
 	pi.on("agent_settled", async (event, ctx) => {
 		if (event.aborted || ctx.mode !== "tui") return;
-		sendNotification("Pi", "Ready for input");
+		sendNotification(formatNotifyTitle(pi, ctx.cwd), "Ready for input");
 	});
 
 	pi.on("ui_prompt_start", async (event, ctx) => {
 		if (ctx.mode !== "tui") return;
-		const title = event.title ? `Input needed: ${event.title}` : "Input needed";
-		sendNotification("Pi", title);
+		const body = event.title ? `Input needed: ${event.title}` : "Input needed";
+		sendNotification(formatNotifyTitle(pi, ctx.cwd), body);
 	});
 }

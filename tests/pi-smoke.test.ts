@@ -86,16 +86,20 @@ describe("real Pi CLI smoke test", () => {
 					`import webSearchExt from ${JSON.stringify(webSearchUrl)};`,
 					"export default function (pi: ExtensionAPI) {",
 					"	const captured = new Map<string, ToolDefinition>();",
-					"	const fakePi = { ...pi, on() {}, registerTool(t: ToolDefinition) { captured.set(t.name, t); } } as ExtensionAPI;",
+					"	const fakePi = { ...pi, on() {}, registerCommand() {}, registerTool(t: ToolDefinition) { captured.set(t.name, t); } } as ExtensionAPI;",
 					"	subagentExt(fakePi);",
 					"	webSearchExt(fakePi);",
 					'	pi.on("session_start", (_e, ctx) => {',
 					'		const keyCtx = { keyHint: (_id: string, d: string) => "ctrl+o " + d };',
-					'		const callOk = Boolean(captured.get("subagent")?.renderCall?.({ agent: "research", task: "hi" }, ctx.ui.theme));',
-					'		const subResOk = Boolean(captured.get("subagent")?.renderResult?.({ content: [{ type: "text", text: "ok" }], details: { mode: "single", results: [{ agent: "research", agentSource: "user", task: "hi", status: "completed", exitCode: 0, stderr: "", usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 3, turns: 1 }, messages: [{ role: "assistant", content: [{ type: "text", text: "**done**" }] }] }] } }, { expanded: true }, ctx.ui.theme, keyCtx));',
-					'		const resOk = Boolean(captured.get("web_search")?.renderResult?.({ content: [{ type: "text", text: "ok" }], details: { sourceCount: 1, backend: "vertex" } }, { expanded: false }, ctx.ui.theme, keyCtx));',
-					'		const fetchResOk = Boolean(captured.get("web_fetch")?.renderResult?.({ content: [{ type: "text", text: "ok" }], details: { chars: 2 } }, { expanded: false }, ctx.ui.theme, keyCtx));',
-					"		const all = pi.getAllTools().map((t) => ({ name: t.name, annotations: t.annotations ?? null, exposure: t.exposure ?? null, promptGuidelines: t.promptGuidelines ?? [] }));",
+					'		const callComp = captured.get("subagent")?.renderCall?.({ agent: "research", task: "hi" }, ctx.ui.theme, keyCtx);',
+					'		const subResComp = captured.get("subagent")?.renderResult?.({ content: [{ type: "text", text: "ok" }], details: { mode: "single", results: [{ agent: "research", agentSource: "user", task: "hi", status: "completed", exitCode: 0, stderr: "", usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 3, turns: 1 }, messages: [{ role: "assistant", content: [{ type: "text", text: "**done**" }] }] }] } }, { expanded: true }, ctx.ui.theme, keyCtx);',
+					'		const resComp = captured.get("web_search")?.renderResult?.({ content: [{ type: "text", text: "ok" }], details: { sourceCount: 1, backend: "vertex" } }, { expanded: false }, ctx.ui.theme, keyCtx);',
+					'		const fetchResComp = captured.get("web_fetch")?.renderResult?.({ content: [{ type: "text", text: "ok" }], details: { chars: 2 } }, { expanded: false }, ctx.ui.theme, keyCtx);',
+					"		const callOk = Boolean(callComp?.render?.(80)?.length);",
+					"		const subResOk = Boolean(subResComp?.render?.(80)?.length);",
+					"		const resOk = Boolean(resComp?.render?.(80)?.length);",
+					"		const fetchResOk = Boolean(fetchResComp?.render?.(80)?.length);",
+					"		const all = pi.getAllTools().map((t) => ({ name: t.name, annotations: t.annotations ?? null, exposure: t.exposure ?? null, promptGuidelines: t.promptGuidelines ?? [], hasOutputSchema: Boolean(t.outputSchema) }));",
 					"		let appendOk = false;",
 					'		let appendErr = "";',
 					"		try {",
@@ -108,7 +112,8 @@ describe("real Pi CLI smoke test", () => {
 					"			});",
 					"			appendOk = true;",
 					"		} catch (e) { appendErr = String(e); }",
-					"		fs.writeFileSync(process.env.PI_SMOKE_OUT!, JSON.stringify({ all, callOk, subResOk, resOk, fetchResOk, appendOk, appendErr }));",
+					'		const hasAgentsCmd = pi.getCommands().some((c) => c.name === "agents");',
+					"		fs.writeFileSync(process.env.PI_SMOKE_OUT!, JSON.stringify({ all, hasAgentsCmd, callOk, subResOk, resOk, fetchResOk, appendOk, appendErr }));",
 					"	});",
 					"}",
 					"",
@@ -136,8 +141,13 @@ describe("real Pi CLI smoke test", () => {
 			assert.ok(byName.get("subagent").promptGuidelines.length > 0);
 			assert.equal(byName.get("web_search").annotations?.readOnlyHint, true);
 			assert.equal(byName.get("web_search").annotations?.openWorldHint, true);
+			assert.equal(byName.get("web_search").hasOutputSchema, true);
+			assert.ok(byName.get("web_search").promptGuidelines.length > 0);
 			assert.equal(byName.get("web_fetch").annotations?.readOnlyHint, true);
 			assert.equal(byName.get("web_fetch").annotations?.openWorldHint, true);
+			assert.equal(byName.get("web_fetch").hasOutputSchema, true);
+			assert.ok(byName.get("web_fetch").promptGuidelines.length > 0);
+			assert.equal(outJson.hasAgentsCmd, true);
 			assert.equal(outJson.callOk, true);
 			assert.equal(outJson.subResOk, true);
 			assert.equal(outJson.resOk, true);

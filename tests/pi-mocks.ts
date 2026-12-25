@@ -16,6 +16,7 @@ export const Type = {
 	Optional: (schema) => ({ optional: true, schema }),
 	String: (opts) => ({ type: "string", opts }),
 	Number: (opts) => ({ type: "number", opts }),
+	Boolean: (opts) => ({ type: "boolean", opts }),
 	Array: (items, opts) => ({ type: "array", items, opts }),
 };
 `,

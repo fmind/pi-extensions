@@ -4,6 +4,7 @@
 
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-works/pi-coding-agent";
+import { sliceSafe } from "../shared.ts";
 
 export const MAX_PARALLEL_TASKS = 8;
 export const MAX_CHAIN_STEPS = 8;
@@ -83,7 +84,7 @@ export function createResult(
 }
 
 function clipPreview(value: unknown, maxChars: number): string | undefined {
-	return typeof value === "string" ? value.slice(0, maxChars) : undefined;
+	return typeof value === "string" ? sliceSafe(value, maxChars) : undefined;
 }
 
 function compactToolCallArgs(toolName: string, args: unknown): Record<string, unknown> {
@@ -130,7 +131,7 @@ function compactToolCallArgs(toolName: string, args: unknown): Record<string, un
 				const json = JSON.stringify(safeArgs) ?? "";
 				return json.length <= MAX_STORED_RAW_ARGS_CHARS
 					? safeArgs
-					: { _truncated: json.slice(0, MAX_TOOL_PREVIEW_CHARS) };
+					: { _truncated: sliceSafe(json, MAX_TOOL_PREVIEW_CHARS) };
 			} catch {
 				return { _truncated: "{...}" };
 			}

@@ -25,9 +25,9 @@ mindmap
 
 ## Features
 
-- **`extensions/notify.ts`**: Emits sanitized OSC 777/99 terminal alerts in TUI mode outside Zellij.
-- **`extensions/subagent/`**: Spawns isolated `pi --mode json -p --no-session --no-approve --exclude-tools subagent` workers confined to the current workspace.
-- **`extensions/web-search/`**: Vertex AI ADC (or Gemini API) `web_search` and SSRF-pinned `web_fetch`.
+- **`extensions/notify.ts`**: Emits sanitized, session-labeled OSC 777/99 terminal alerts in TUI mode outside Zellij.
+- **`extensions/subagent/`**: Spawns isolated `pi --mode json -p --no-session --no-approve --exclude-tools subagent` workers confined to the current workspace, injects user agents lazily via `before_agent_start`, and exposes `/agents` to inspect resolved agents.
+- **`extensions/web-search/`**: Vertex AI ADC (or Gemini API / Pi `modelRegistry`) `web_search` with catalog cost tracking and SSRF-pinned `web_fetch` (bounded `gzip`/`deflate`/`br` decompression and Pi `outputSchema`/`structuredContent` for `codemode`).
 
 ## Install
 

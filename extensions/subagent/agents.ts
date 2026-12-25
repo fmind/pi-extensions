@@ -40,8 +40,12 @@ const MAX_AGENT_FILE_BYTES = 256 * 1024;
 const MAX_AGENT_FILES = 64;
 
 const VALID_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-const VALID_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
+const VALID_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/;
 const VALID_TOOL_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+
+export function isAgentScope(value: unknown): value is AgentScope {
+	return value === "user" || value === "project" || value === "both";
+}
 const CTRL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]+:/;
 
@@ -175,7 +179,7 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 		} catch {
 			continue;
 		}
-		const contentSha256 = createHash("sha256").update(content).digest("hex");
+		const contentSha256 = source === "project" ? createHash("sha256").update(content).digest("hex") : undefined;
 
 		let frontmatter: AgentFrontmatter;
 		let body: string;
@@ -275,7 +279,7 @@ export const BUILTIN_USER_AGENTS: readonly AgentConfig[] = [
 ];
 
 export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryResult {
-	if (scope !== "user" && scope !== "project" && scope !== "both") {
+	if (!isAgentScope(scope)) {
 		return { agents: [], projectAgentsDir: null };
 	}
 

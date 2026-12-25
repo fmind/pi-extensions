@@ -73,12 +73,30 @@ describe("subagent rendering", () => {
 		};
 
 		const fallbackErr = renderSubagentResult(
-			{ content: [{ type: "text", text: "Invalid agentScope" }], isError: true },
+			{ content: [{ type: "text", text: "Invalid agentScope" }], details: undefined, isError: true },
 			false,
 			spyTheme,
 		);
 		assert.equal((fallbackErr as any).text, "Invalid agentScope");
 		assert.ok(fgCalls.some((c) => c.color === "error" && c.text === "Invalid agentScope"));
+
+		fgCalls.length = 0;
+		const contextErr = renderSubagentResult(
+			{ content: [{ type: "text", text: "Scoped error" }], details: undefined },
+			false,
+			spyTheme,
+			{ keyHint: (_id, desc) => desc, isError: true },
+		);
+		assert.equal((contextErr as any).text, "Scoped error");
+		assert.ok(fgCalls.some((c) => c.color === "error" && c.text === "Scoped error"));
+
+		const reusableCall = renderSubagentCall({ agent: "research", task: "first" }, THEME);
+		const reusedCall = renderSubagentCall({ agent: "worker", task: "second" }, THEME, {
+			keyHint: (_id, desc) => desc,
+			lastComponent: reusableCall,
+		});
+		assert.equal(reusedCall, reusableCall);
+		assert.match(reusedCall.text, /worker/);
 
 		const runningSingle = renderSubagentResult(
 			{
@@ -157,12 +175,25 @@ describe("subagent rendering", () => {
 			},
 			false,
 			THEME,
-			{ keyHint: (_id, desc) => `alt+o ${desc}` },
+			{ keyHint: (_id, desc) => `alt+o ${desc}`, durationMs: 1_300 },
 		);
 		assert.match((collapsedMultiline as any).text, /line 1\nline 2\nline 3\n\.\.\./);
 		assert.doesNotMatch((collapsedMultiline as any).text, /line 4/);
 		assert.match((collapsedMultiline as any).text, /\(alt\+o to expand\)/);
 		assert.match((collapsedMultiline as any).text, /2 turns/);
+		assert.match((collapsedMultiline as any).text, /1\.3s/);
+
+		const reusedCollapsed = renderSubagentResult(
+			{
+				content: [{ type: "text", text: "ok" }],
+				details: { mode: "single", results: [multilineSingle] },
+			},
+			false,
+			THEME,
+			{ keyHint: (_id, desc) => `alt+o ${desc}`, durationMs: 450, lastComponent: collapsedMultiline },
+		);
+		assert.equal(reusedCollapsed, collapsedMultiline);
+		assert.match((reusedCollapsed as any).text, /450ms/);
 
 		const expandedSingle = renderSubagentResult(
 			{
@@ -197,12 +228,28 @@ describe("subagent rendering", () => {
 			...createResult("research", "scan", "completed", { step: 1 }),
 			messages: [{ role: "assistant", content: [{ type: "text", text: "done ok" }] }],
 		};
-		const expandedChain = renderSubagentResult(
+		const runningExpandedChain = renderSubagentResult(
 			{ content: [{ type: "text", text: "ok" }], details: { mode: "chain", results: [okChild, runningChild] } },
 			true,
 			THEME,
 		);
-		assert.match((expandedChain as any).children.map((c: any) => c.text ?? "").join("\n"), /Step 1: research/);
+		assert.equal("children" in runningExpandedChain, false, "active chain stays collapsed Text to avoid thrash");
+		assert.match((runningExpandedChain as any).text, /Step 1: research/);
+		assert.match((runningExpandedChain as any).text, /\(running\.\.\.\)/);
+
+		const doneStep2: SingleResult = {
+			...createResult("worker", "build", "completed", { step: 2 }),
+			messages: [{ role: "assistant", content: [{ type: "text", text: "step 2 ok" }] }],
+		};
+		const expandedChain = renderSubagentResult(
+			{ content: [{ type: "text", text: "ok" }], details: { mode: "chain", results: [okChild, doneStep2] } },
+			true,
+			THEME,
+			{ keyHint: (_id, desc) => desc, durationMs: 2_100 },
+		);
+		const expandedChainText = (expandedChain as any).children.map((c: any) => c.text ?? "").join("\n");
+		assert.match(expandedChainText, /Step 1: research/);
+		assert.match(expandedChainText, /Total: 2\.1s/);
 
 		const runningParallel = renderSubagentResult(
 			{

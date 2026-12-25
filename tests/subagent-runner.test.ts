@@ -17,24 +17,7 @@ import {
 	truncateModelOutput,
 	truncateParallelOutput,
 } from "../extensions/subagent/utils.ts";
-import { withEnv } from "./helpers.ts";
-
-function isPidAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-async function waitForDead(pid: number, maxPolls = 40): Promise<boolean> {
-	for (let i = 0; i < maxPolls; i++) {
-		if (!isPidAlive(pid)) return true;
-		await new Promise((r) => setTimeout(r, 25));
-	}
-	return !isPidAlive(pid);
-}
+import { waitForDead, withEnv } from "./helpers.ts";
 
 describe("subagent runner and utils", () => {
 	it("compacts assistant messages, strips thinking/heavy args, trims prior prose, and enforces message cap", () => {
@@ -155,6 +138,56 @@ describe("subagent runner and utils", () => {
 		}
 		assert.equal(current.messages.length, 200);
 		assert.equal(getFinalOutput(current.messages), "msg-209");
+
+		// Zero-token / zero-cost usage skips pi.appendUsage; partial usage is normalized cleanly
+		const usageCalls: Array<Record<string, unknown>> = [];
+		const spyPi = {
+			appendUsage(entry: Record<string, unknown>) {
+				usageCalls.push(entry);
+			},
+		} as unknown as ExtensionAPI;
+		const usageRes = createResult("reviewer", "check", "running");
+		applyJsonSessionLine(
+			JSON.stringify({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "google-vertex",
+					model: "gemini-4-argon",
+					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } },
+					content: [],
+				},
+			}),
+			usageRes,
+			spyPi,
+			"reviewer",
+		);
+		assert.equal(usageCalls.length, 0);
+
+		applyJsonSessionLine(
+			JSON.stringify({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "google-vertex",
+					model: "gemini-4-argon",
+					usage: { input: 10, output: 5 },
+					content: [{ type: "text", text: "ok" }],
+				},
+			}),
+			usageRes,
+			spyPi,
+			"reviewer",
+		);
+		assert.equal(usageCalls.length, 1);
+		assert.equal((usageCalls[0] as any).usage.totalTokens, 15);
+		assert.deepEqual((usageCalls[0] as any).usage.cost, {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			total: 0,
+		});
 	});
 
 	it("parses strict concurrency and timeout env vars and truncates outputs safely", () => {
@@ -618,6 +651,84 @@ setInterval(() => {}, 1000);
 				assert.equal(extRes.status, "failed");
 				assert.equal(extRes.terminationSignal, "SIGKILL");
 				assert.equal(await waitForDead(Number.parseInt(fs.readFileSync(extPidFile, "utf8"), 10)), true);
+			});
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("bounds oversized stdout lines, classifies exit-0 stopReason errors/aborts, and handles ENOENT spawns", async () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-runner-edge-"));
+		try {
+			await withEnv({ PI_CODING_AGENT_DIR: path.join(tmp, "empty-agent") }, async () => {
+				const pi = { appendUsage() {} } as unknown as ExtensionAPI;
+				const resolved = resolveAgent(tmp, "user", "research");
+
+				const edgePi = path.join(tmp, "edge-pi.mjs");
+				fs.writeFileSync(
+					edgePi,
+					`
+const task = process.argv[process.argv.length - 1] || "";
+if (task.includes("BIG_LINE")) {
+  process.stdout.write("x".repeat(4096) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "after-big" }] } }) + "\\n");
+  process.stdout.write("y".repeat(2048));
+} else if (task.includes("STOP_ERROR")) {
+  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "provider boom", content: [] } }) + "\\n");
+} else if (task.includes("STOP_ABORT")) {
+  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "aborted", errorMessage: "stopped", content: [] } }) + "\\n");
+}
+`,
+				);
+				const invocation = (args: string[]) => ({ command: process.execPath, args: [edgePi, ...args] });
+
+				const bigLineRes = await runSingleAgent({
+					pi,
+					dispatchDefaults: { contextTrusted: true },
+					resolvedAgent: resolved,
+					agentName: "research",
+					task: "BIG_LINE",
+					options: { invocation, maxStdoutLineBytes: 512 },
+				});
+				assert.equal(bigLineRes.status, "completed");
+				assert.equal(getFinalOutput(bigLineRes.messages), "after-big");
+				assert.equal(bigLineRes.messages.length, 1);
+
+				const stopErrRes = await runSingleAgent({
+					pi,
+					dispatchDefaults: { contextTrusted: true },
+					resolvedAgent: resolved,
+					agentName: "research",
+					task: "STOP_ERROR",
+					options: { invocation },
+				});
+				assert.equal(stopErrRes.exitCode, 0);
+				assert.equal(stopErrRes.status, "failed");
+				assert.equal(formatFailureStatus(stopErrRes), "error");
+				assert.equal(stopErrRes.errorMessage, "provider boom");
+
+				const stopAbortRes = await runSingleAgent({
+					pi,
+					dispatchDefaults: { contextTrusted: true },
+					resolvedAgent: resolved,
+					agentName: "research",
+					task: "STOP_ABORT",
+					options: { invocation },
+				});
+				assert.equal(stopAbortRes.exitCode, 0);
+				assert.equal(stopAbortRes.status, "aborted");
+				assert.equal(formatFailureStatus(stopAbortRes), "aborted");
+
+				const enoentRes = await runSingleAgent({
+					pi,
+					dispatchDefaults: { contextTrusted: true },
+					resolvedAgent: resolved,
+					agentName: "research",
+					task: "missing-bin",
+					options: { invocation: () => ({ command: path.join(tmp, "does-not-exist-pi"), args: [] }) },
+				});
+				assert.equal(enoentRes.status, "failed");
+				assert.match(enoentRes.errorMessage ?? "", /Failed to spawn subagent/);
 			});
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });

@@ -5,18 +5,23 @@ import * as path from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import subagentExtension from "../extensions/subagent/index.ts";
-import { makeCtx, THEME, withEnv } from "./helpers.ts";
+import { makeCtx, THEME, waitForDead, withEnv } from "./helpers.ts";
 
 function setupExtension(fakePi: string, extraOptions: Record<string, unknown> = {}) {
 	const tools = new Map<string, ToolDefinition>();
 	const hooks = new Map<string, (...args: any[]) => any>();
+	const commands = new Map<string, any>();
 	const state = { staleAfterShutdown: false };
 	const pi = {
 		on(event: string, handler: (...args: any[]) => any) {
 			hooks.set(event, handler);
+			return () => {};
 		},
 		registerTool(tool: ToolDefinition) {
 			tools.set(tool.name, tool);
+		},
+		registerCommand(name: string, options: any) {
+			commands.set(name, options);
 		},
 		appendUsage() {
 			if (state.staleAfterShutdown) throw new Error("stale ExtensionAPI after session replacement");
@@ -27,24 +32,7 @@ function setupExtension(fakePi: string, extraOptions: Record<string, unknown> = 
 		postExitGraceMs: 80,
 		...extraOptions,
 	});
-	return { subagent: tools.get("subagent")!, hooks, state };
-}
-
-function isPidAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-async function waitForDead(pid: number, maxPolls = 40): Promise<boolean> {
-	for (let i = 0; i < maxPolls; i++) {
-		if (!isPidAlive(pid)) return true;
-		await new Promise((r) => setTimeout(r, 25));
-	}
-	return !isPidAlive(pid);
+	return { subagent: tools.get("subagent")!, hooks, commands, state };
 }
 
 function writeModesFakePi(tmp: string, swapTarget: string, outsideDir: string, ignoreTermPidFile: string): string {
@@ -122,20 +110,76 @@ describe("subagent extension integration", () => {
 				const { subagent, hooks } = setupExtension(fakePi);
 				assert.equal(hooks.has("tool_result"), false);
 				assert.equal(hooks.has("session_shutdown"), true);
+				assert.equal(hooks.has("before_agent_start"), true);
 				assert.equal(subagent.exposure, "model-only");
 				assert.ok((subagent.promptGuidelines?.length ?? 0) > 0);
 				assert.doesNotMatch(subagent.description, /fmind-review-\*/);
-				assert.match(subagent.description, /any user agents in/);
+				assert.match(subagent.description, /plus any user agents in \.pi\/agents\./);
 
 				const customUserDir = path.join(tmp, "__empty_user_dir__", "agents");
 				fs.mkdirSync(customUserDir, { recursive: true });
 				fs.writeFileSync(
 					path.join(customUserDir, "alpha-review.md"),
-					"---\nname: alpha-review\ndescription: custom user agent\n---\nbody\n",
+					"---\nname: alpha-review\ndescription: custom user agent\ntools: [read, grep]\n---\nbody\n",
 				);
-				const { subagent: withUserAgent } = setupExtension(fakePi);
-				assert.match(withUserAgent.description, /alpha-review/);
-				assert.doesNotMatch(withUserAgent.description, /fmind-review-\*/);
+				const { subagent: withUserAgent, hooks: userHooks, commands: userCommands } = setupExtension(fakePi);
+				assert.doesNotMatch(withUserAgent.description, /alpha-review/);
+				const agentsCmd = userCommands.get("agents");
+				assert.ok(agentsCmd, "expected /agents command to be registered");
+				assert.deepEqual(agentsCmd.getArgumentCompletions("p"), [{ value: "project", label: "project" }]);
+				assert.equal(agentsCmd.getArgumentCompletions("z"), null);
+				const notices: Array<{ msg: string; level?: string }> = [];
+				const notifyCtx = (extra: Record<string, unknown> = {}) =>
+					makeCtx(tmp, {
+						ui: {
+							confirm: async () => true,
+							notify: (msg, level) => notices.push({ msg, level }),
+							theme: THEME,
+						},
+						...extra,
+					});
+				await agentsCmd.handler("bad", notifyCtx());
+				assert.equal(notices[0]?.level, "warning");
+				notices.length = 0;
+				await agentsCmd.handler("", notifyCtx());
+				assert.match(notices[0]?.msg ?? "", /research \(builtin\)/);
+				assert.match(notices[0]?.msg ?? "", /alpha-review \(user\)/);
+				assert.match(notices[0]?.msg ?? "", /research \(project, shadows user\)/);
+				notices.length = 0;
+				await agentsCmd.handler("project", notifyCtx());
+				assert.doesNotMatch(notices[0]?.msg ?? "", /alpha-review/);
+				assert.match(notices[0]?.msg ?? "", /custom \(project\)/);
+				notices.length = 0;
+				await agentsCmd.handler("user", notifyCtx());
+				assert.doesNotMatch(notices[0]?.msg ?? "", /shadows user/);
+				assert.match(notices[0]?.msg ?? "", /alpha-review \(user\)/);
+
+				const activeEvent = {
+					systemPrompt: "",
+					systemPromptOptions: { selectedTools: ["read", "subagent"], sections: {} as Record<string, string> },
+				};
+				await userHooks.get("before_agent_start")?.(activeEvent, makeCtx(tmp));
+				assert.match(activeEvent.systemPromptOptions.sections.subagents ?? "", /alpha-review: custom user agent/);
+				assert.match(activeEvent.systemPromptOptions.sections.subagents ?? "", /tools: read, grep/);
+
+				const inactiveEvent = {
+					systemPrompt: "",
+					systemPromptOptions: {
+						selectedTools: ["read"],
+						sections: { subagents: "stale" } as Record<string, string>,
+					},
+				};
+				await userHooks.get("before_agent_start")?.(inactiveEvent, makeCtx(tmp));
+				assert.equal("subagents" in inactiveEvent.systemPromptOptions.sections, false);
+
+				assert.ok(withUserAgent.renderCall?.({ agent: "research", task: "hi" }, THEME));
+				assert.ok(
+					withUserAgent.renderResult?.(
+						{ content: [{ type: "text", text: "ok" }], details: undefined },
+						{ expanded: false },
+						THEME,
+					),
+				);
 
 				const headlessBlocked = await subagent.execute(
 					"1",
@@ -198,6 +242,21 @@ describe("subagent extension integration", () => {
 					undefined,
 				);
 				assert.equal(approveCalls, 1);
+				const approvedNotices: string[] = [];
+				// Verify /agents reflects live approval state on the same extension instance
+				const { subagent: cmdSub, commands: cmdMap } = setupExtension(fakePi);
+				await cmdSub.execute(
+					"a1",
+					{ agent: "custom", task: "approve-me", agentScope: "project" },
+					undefined,
+					undefined,
+					makeCtx(tmp, { hasUI: true, isProjectTrusted: () => true }),
+				);
+				await cmdMap.get("agents").handler("project", {
+					...makeCtx(tmp),
+					ui: { confirm: async () => true, notify: (m: string) => approvedNotices.push(m), theme: THEME },
+				});
+				assert.match(approvedNotices[0] ?? "", /custom \(project, approved\)/);
 				assert.equal(
 					(
 						await subagent.execute(
@@ -337,6 +396,21 @@ describe("subagent extension integration", () => {
 				);
 				assert.equal(chainTooBig.isError, true);
 				assert.match(chainTooBig.content[0]?.text ?? "", /exceeds/i);
+
+				const chainAmp = await subagent.execute(
+					"5b",
+					{
+						chain: [
+							{ agent: "research", task: "EMIT_BIG" },
+							{ agent: "research", task: "{previous}".repeat(11_000) },
+						],
+					},
+					undefined,
+					undefined,
+					makeCtx(tmp),
+				);
+				assert.equal(chainAmp.isError, true);
+				assert.match(chainAmp.content[0]?.text ?? "", /exceeds/i);
 
 				const toctouChain = await subagent.execute(
 					"6",
@@ -528,25 +602,33 @@ process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "ass
 				assert.equal(parallelShutdown.isError, true);
 				assert.equal((parallelShutdown.details as any).results.length, 2);
 
-				// SIGTERM-ignoring child + grandchild must be SIGKILLed when shutdownGraceMs expires (well before runner's 5s killTimer)
+				// SIGTERM-ignoring child + grandchild must be SIGKILLed and prompt temp dir removed when shutdownGraceMs expires
+				const scopedTmp = path.join(tmp, "tmp-prompts");
+				fs.mkdirSync(scopedTmp, { recursive: true });
 				state.staleAfterShutdown = false;
 				shutdownPromise = undefined;
 				let shutdownStartedAt = 0;
-				const ignoredRes = await subagent.execute(
-					"3",
-					{ agent: "research", task: "IGNORE_TERM_SHUTDOWN" },
-					undefined,
-					(partial) => {
-						if (partial.content[0]?.text === "armed" && !shutdownPromise) {
-							shutdownStartedAt = performance.now();
-							shutdownPromise = hooks.get("session_shutdown")?.({}, makeCtx(tmp));
-						}
-					},
-					makeCtx(tmp),
+				const ignoredRes = await withEnv({ TMPDIR: scopedTmp }, () =>
+					subagent.execute(
+						"3",
+						{ agent: "research", task: "IGNORE_TERM_SHUTDOWN" },
+						undefined,
+						(partial) => {
+							if (partial.content[0]?.text === "armed" && !shutdownPromise) {
+								shutdownStartedAt = performance.now();
+								shutdownPromise = hooks.get("session_shutdown")?.({}, makeCtx(tmp));
+							}
+						},
+						makeCtx(tmp),
+					),
 				);
 				await shutdownPromise;
 				assert.equal(ignoredRes.isError, true);
 				assert.equal(await waitForDead(Number.parseInt(fs.readFileSync(gcPidFile, "utf8"), 10)), true);
+				assert.deepEqual(
+					fs.readdirSync(scopedTmp, { withFileTypes: true }).filter((e) => e.name.startsWith("pi-subagent-")),
+					[],
+				);
 				assert.ok(
 					performance.now() - shutdownStartedAt < 2_500,
 					"shutdown cleanup must SIGKILL well before 5s killTimer",

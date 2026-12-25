@@ -21,6 +21,7 @@ import {
 } from "./utils.ts";
 
 const POST_EXIT_CLOSE_GRACE_MS = 250;
+const MAX_STDOUT_LINE_BYTES = 4 * 1024 * 1024;
 const STDERR_TRUNCATED_SUFFIX = "\n[stderr truncated]";
 
 export interface DispatchDefaults {
@@ -33,6 +34,7 @@ export interface RunAgentOptions {
 	timeoutMs?: number;
 	postExitGraceMs?: number;
 	postExitMaxDrainMs?: number;
+	maxStdoutLineBytes?: number;
 	registerCleanup?: (reap: () => void) => () => void;
 	invocation?: (args: string[]) => { command: string; args: string[] };
 }
@@ -122,29 +124,50 @@ export function applyJsonSessionLine(
 	}
 	currentResult.usage.turns++;
 	if (message.usage) {
-		currentResult.usage.input += message.usage.input ?? 0;
-		currentResult.usage.output += message.usage.output ?? 0;
-		currentResult.usage.cacheRead += message.usage.cacheRead ?? 0;
-		currentResult.usage.cacheWrite += message.usage.cacheWrite ?? 0;
-		currentResult.usage.cost += message.usage.cost?.total ?? 0;
+		const input = message.usage.input ?? 0;
+		const output = message.usage.output ?? 0;
+		const cacheRead = message.usage.cacheRead ?? 0;
+		const cacheWrite = message.usage.cacheWrite ?? 0;
+		const costTotal = message.usage.cost?.total ?? 0;
+		const totalTokens = message.usage.totalTokens ?? input + output + cacheRead + cacheWrite;
+		currentResult.usage.input += input;
+		currentResult.usage.output += output;
+		currentResult.usage.cacheRead += cacheRead;
+		currentResult.usage.cacheWrite += cacheWrite;
+		currentResult.usage.cost += costTotal;
 		currentResult.usage.contextTokens = message.usage.totalTokens ?? 0;
+		if (message.provider && message.model && (totalTokens > 0 || costTotal > 0)) {
+			try {
+				pi.appendUsage({
+					kind: "subagent",
+					provider: message.provider,
+					model: message.model,
+					usage: {
+						input,
+						output,
+						cacheRead,
+						cacheWrite,
+						...(message.usage.cacheWrite1h !== undefined ? { cacheWrite1h: message.usage.cacheWrite1h } : {}),
+						...(message.usage.reasoning !== undefined ? { reasoning: message.usage.reasoning } : {}),
+						totalTokens,
+						cost: {
+							input: message.usage.cost?.input ?? 0,
+							output: message.usage.cost?.output ?? 0,
+							cacheRead: message.usage.cost?.cacheRead ?? 0,
+							cacheWrite: message.usage.cost?.cacheWrite ?? 0,
+							total: costTotal,
+						},
+					},
+					note: agentName,
+				});
+			} catch {
+				/* ignore stale ExtensionAPI after session replacement/shutdown */
+			}
+		}
 	}
 	if (!currentResult.model) currentResult.model = message.model;
 	currentResult.stopReason = message.stopReason;
 	currentResult.errorMessage = message.errorMessage;
-	if (message.provider && message.model && message.usage) {
-		try {
-			pi.appendUsage({
-				kind: "subagent",
-				provider: message.provider,
-				model: message.model,
-				usage: message.usage,
-				note: agentName,
-			});
-		} catch {
-			/* ignore stale ExtensionAPI after session replacement/shutdown */
-		}
-	}
 	return true;
 }
 
@@ -200,6 +223,16 @@ export async function runSingleAgent({
 	}
 
 	let tmpPromptDir: string | null = null;
+	const cleanupTmpPromptDir = () => {
+		if (!tmpPromptDir) return;
+		const dir = tmpPromptDir;
+		tmpPromptDir = null;
+		try {
+			fs.rmSync(dir, { recursive: true, force: true });
+		} catch {
+			/* ignore */
+		}
+	};
 	const currentResult = createResult(agentName, task, "running", { agentSource: agent.source, model, step });
 	const emitUpdate = () => {
 		try {
@@ -212,6 +245,7 @@ export async function runSingleAgent({
 	const timeoutMs = options.timeoutMs ?? resolveSubagentTimeoutMs();
 	const postExitGraceMs = options.postExitGraceMs ?? POST_EXIT_CLOSE_GRACE_MS;
 	const postExitMaxDrainMs = options.postExitMaxDrainMs ?? Math.max(postExitGraceMs * 8, 2_000);
+	const maxStdoutLineBytes = options.maxStdoutLineBytes ?? MAX_STDOUT_LINE_BYTES;
 
 	try {
 		if (agent.systemPrompt.trim()) {
@@ -258,6 +292,8 @@ export async function runSingleAgent({
 			let maxDrainTimer: ReturnType<typeof setTimeout> | undefined;
 			let unregisterCleanup: (() => void) | undefined;
 			let buffer = "";
+			let bufferBytes = 0;
+			let discardingLine = false;
 			let proc: ReturnType<typeof spawn>;
 
 			const killTree = (sig: NodeJS.Signals): boolean => {
@@ -349,12 +385,19 @@ export async function runSingleAgent({
 			}
 			unregisterCleanup = options.registerCleanup?.(() => {
 				killTree("SIGKILL");
+				cleanupTmpPromptDir();
 			});
 
 			const flushBuffer = () => {
-				if (!buffer) return;
+				if (discardingLine || !buffer) {
+					buffer = "";
+					bufferBytes = 0;
+					discardingLine = false;
+					return;
+				}
 				const remaining = buffer;
 				buffer = "";
+				bufferBytes = 0;
 				if (applyJsonSessionLine(remaining, currentResult, pi, agentName)) emitUpdate();
 			};
 
@@ -362,10 +405,39 @@ export async function runSingleAgent({
 			proc.stderr?.setEncoding("utf8");
 			proc.stdout?.on("data", (data: string) => {
 				if (settled) return;
-				const lines = data.split("\n");
-				lines[0] = buffer + (lines[0] ?? "");
-				buffer = lines.pop() || "";
-				for (const line of lines) {
+				let offset = 0;
+				while (offset < data.length) {
+					const nlIdx = data.indexOf("\n", offset);
+					if (nlIdx === -1) {
+						const tail = data.slice(offset);
+						if (!discardingLine) {
+							const tailBytes = Buffer.byteLength(tail, "utf8");
+							if (bufferBytes + tailBytes > maxStdoutLineBytes) {
+								buffer = "";
+								bufferBytes = 0;
+								discardingLine = true;
+							} else {
+								buffer += tail;
+								bufferBytes += tailBytes;
+							}
+						}
+						break;
+					}
+					const segment = data.slice(offset, nlIdx);
+					offset = nlIdx + 1;
+					if (discardingLine) {
+						discardingLine = false;
+						continue;
+					}
+					const segmentBytes = Buffer.byteLength(segment, "utf8");
+					if (bufferBytes + segmentBytes > maxStdoutLineBytes) {
+						buffer = "";
+						bufferBytes = 0;
+						continue;
+					}
+					const line = buffer ? buffer + segment : segment;
+					buffer = "";
+					bufferBytes = 0;
 					if (applyJsonSessionLine(line, currentResult, pi, agentName)) emitUpdate();
 				}
 				if (exited) schedulePostExit();
@@ -454,12 +526,6 @@ export async function runSingleAgent({
 		}
 		return currentResult;
 	} finally {
-		if (tmpPromptDir) {
-			try {
-				fs.rmSync(tmpPromptDir, { recursive: true, force: true });
-			} catch {
-				/* ignore */
-			}
-		}
+		cleanupTmpPromptDir();
 	}
 }

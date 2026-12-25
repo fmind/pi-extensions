@@ -208,12 +208,29 @@ declare module "node:url" {
 	export function pathToFileURL(p: string): URL;
 }
 
+declare module "node:zlib" {
+	export interface ZlibTransform {
+		on(event: string, listener: (...args: any[]) => void): this;
+		write(chunk: Uint8Array): boolean;
+		end(): void;
+		flush?(kind?: number, callback?: () => void): void;
+		destroy(error?: Error): this;
+	}
+	export function createGunzip(): ZlibTransform;
+	export function createInflate(): ZlibTransform;
+	export function createBrotliDecompress(): ZlibTransform;
+	export function gzipSync(buf: Uint8Array | string): Buffer;
+	export function deflateSync(buf: Uint8Array | string): Buffer;
+	export function brotliCompressSync(buf: Uint8Array | string): Buffer;
+}
+
 declare module "typebox" {
 	export const Type: {
 		Object(props: Record<string, any>, opts?: Record<string, unknown>): any;
 		Optional(schema: any): any;
 		String(opts?: Record<string, unknown>): any;
 		Number(opts?: Record<string, unknown>): any;
+		Boolean(opts?: Record<string, unknown>): any;
 		Array(items: any, opts?: Record<string, unknown>): any;
 	};
 }
@@ -222,12 +239,30 @@ declare module "@earendil-works/pi-agent-core" {
 	export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	export interface AgentToolResult<T = any> {
 		content: Array<{ type: string; text?: string; [key: string]: any }>;
-		details?: T;
+		details: T;
+		structuredContent?: unknown;
 		isError?: boolean;
 	}
 }
 
 declare module "@earendil-works/pi-ai" {
+	export interface UsageCost {
+		input: number;
+		output: number;
+		cacheRead: number;
+		cacheWrite: number;
+		total: number;
+	}
+	export interface Usage {
+		input: number;
+		output: number;
+		cacheRead: number;
+		cacheWrite: number;
+		cacheWrite1h?: number;
+		reasoning?: number;
+		totalTokens: number;
+		cost: UsageCost;
+	}
 	export interface TextContent {
 		type: "text";
 		text: string;
@@ -249,6 +284,8 @@ declare module "@earendil-works/pi-ai" {
 			output?: number;
 			cacheRead?: number;
 			cacheWrite?: number;
+			cacheWrite1h?: number;
+			reasoning?: number;
 			totalTokens?: number;
 			cost?: { total?: number; [key: string]: number | undefined };
 		};
@@ -272,6 +309,12 @@ declare module "@earendil-works/pi-ai" {
 		name?: string;
 		api?: T;
 		baseUrl?: string;
+		cost?: {
+			input: number;
+			output: number;
+			cacheRead: number;
+			cacheWrite: number;
+		};
 	}
 	export function StringEnum<T extends readonly string[]>(values: T, opts?: Record<string, unknown>): any;
 }
@@ -298,7 +341,7 @@ declare module "@earendil-works/pi-tui" {
 
 declare module "@earendil-works/pi-coding-agent" {
 	import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
-	import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
+	import type { Model, Usage } from "@earendil-works/pi-ai";
 	export const CONFIG_DIR_NAME: string;
 	export const DEFAULT_MAX_BYTES: number;
 	export const DEFAULT_MAX_LINES: number;
@@ -314,8 +357,20 @@ declare module "@earendil-works/pi-coding-agent" {
 		kind: string;
 		provider: string;
 		model: string;
-		usage: NonNullable<AssistantMessage["usage"]>;
+		usage: Usage;
 		note?: string;
+	}
+	export interface BuildSystemPromptOptions {
+		selectedTools?: string[];
+		hiddenTools?: string[];
+		sections: Record<string, string>;
+		[key: string]: any;
+	}
+	export interface BeforeAgentStartEvent {
+		messageType?: "user" | "custom";
+		prompt?: string;
+		systemPrompt: string;
+		systemPromptOptions: BuildSystemPromptOptions;
 	}
 	export interface AgentSettledEvent {
 		aborted?: boolean;
@@ -343,7 +398,7 @@ declare module "@earendil-works/pi-coding-agent" {
 		totalBytes: number;
 		outputBytes: number;
 	};
-	export interface ExtensionTheme {
+	export interface Theme {
 		fg(color: string, text: string): string;
 		bg(color: string, text: string): string;
 		bold(text: string): string;
@@ -356,7 +411,17 @@ declare module "@earendil-works/pi-coding-agent" {
 		isPartial?: boolean;
 		isError?: boolean;
 		argsComplete?: boolean;
+		durationMs?: number;
 		lastComponent?: unknown;
+	}
+	export interface ModelRegistry {
+		find?(provider: string, id: string): Model<any> | undefined;
+		getProviderAuth?(provider: string): Promise<{ auth?: { apiKey?: string }; source?: string } | undefined>;
+	}
+	export interface CommandOptions {
+		description?: string;
+		getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string }> | null;
+		handler: (args: string, ctx: ExtensionContext) => void | Promise<void>;
 	}
 	export interface ExtensionContext {
 		readonly cwd: string;
@@ -364,13 +429,14 @@ declare module "@earendil-works/pi-coding-agent" {
 		readonly hasUI: boolean;
 		readonly signal?: AbortSignal;
 		readonly model?: Model<any>;
+		readonly modelRegistry?: ModelRegistry;
 		readonly thinkingLevel?: ThinkingLevel;
 		getSystemPrompt?(): string;
 		isProjectTrusted(): boolean;
 		ui: {
 			confirm(title: string, message: string, options?: { signal?: AbortSignal; timeout?: number }): Promise<boolean>;
 			notify(message: string, level?: "info" | "warning" | "error"): void;
-			theme: ExtensionTheme;
+			theme: Theme;
 		};
 	}
 	export interface ToolDefinition {
@@ -382,6 +448,7 @@ declare module "@earendil-works/pi-coding-agent" {
 		exposure?: ToolExposure;
 		annotations?: ToolAnnotations;
 		parameters: any;
+		outputSchema?: any;
 		execute(
 			toolCallId: string,
 			params: any,
@@ -389,21 +456,24 @@ declare module "@earendil-works/pi-coding-agent" {
 			onUpdate: ((partial: AgentToolResult<any>) => void) | undefined,
 			ctx: ExtensionContext,
 		): Promise<AgentToolResult<any>>;
-		renderCall?(args: any, theme: ExtensionTheme, context?: ToolRenderContext): any;
+		renderCall?(args: any, theme: Theme, context?: ToolRenderContext): any;
 		renderResult?(
 			result: AgentToolResult<any>,
 			options: { expanded: boolean; isPartial?: boolean },
-			theme: ExtensionTheme,
+			theme: Theme,
 			context?: ToolRenderContext,
 		): any;
 	}
 	export interface ExtensionAPI {
-		on(event: "agent_settled", handler: (event: AgentSettledEvent, ctx: ExtensionContext) => any): void;
-		on(event: "ui_prompt_start", handler: (event: UiPromptStartEvent, ctx: ExtensionContext) => any): void;
-		on(event: "session_shutdown", handler: (event: SessionShutdownEvent, ctx: ExtensionContext) => any): void;
-		on(event: string, handler: (event: any, ctx: ExtensionContext) => any): void;
+		on(event: "before_agent_start", handler: (event: BeforeAgentStartEvent, ctx: ExtensionContext) => any): () => void;
+		on(event: "agent_settled", handler: (event: AgentSettledEvent, ctx: ExtensionContext) => any): () => void;
+		on(event: "ui_prompt_start", handler: (event: UiPromptStartEvent, ctx: ExtensionContext) => any): () => void;
+		on(event: "session_shutdown", handler: (event: SessionShutdownEvent, ctx: ExtensionContext) => any): () => void;
+		on(event: string, handler: (event: any, ctx: ExtensionContext) => any): () => void;
 		registerTool(tool: ToolDefinition): void;
+		registerCommand?(name: string, options: CommandOptions): void;
 		appendUsage(entry: UsageRecord): void;
+		getSessionName?(): string | undefined;
 		getCommands?(): Array<{ name: string }>;
 		exec(
 			command: string,
