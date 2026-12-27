@@ -114,8 +114,7 @@ run = "node --test --experimental-test-coverage --test-coverage-exclude='tests/*
 [tasks.upgrade]
 description = "Upgrade pinned mise tools, GitHub Actions SHAs, and dprint plugins"
 run = [
-  "mise upgrade --bump --pin --no-global --no-prune",
-  "mise lock",
+  "dot tool mise upgrade",
   "arbitre update --apply",
   "dprint config update --minimum-dependency-age P2D --yes",
 ]
