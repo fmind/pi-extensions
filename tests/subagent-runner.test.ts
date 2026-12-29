@@ -386,6 +386,38 @@ if (taskArg.includes("HANG_GRANDCHILD")) {
 				assert.ok(openArgs.includes("--no-mcp"));
 				assert.ok(!openArgs.includes("--tools"));
 
+				const customThinkingRes = await runSingleAgent({
+					pi,
+					dispatchDefaults: { model: "google-vertex/gemini-4-argon", thinkingLevel: "low", contextTrusted: true },
+					resolvedAgent: {
+						...resolved,
+						agent: { ...resolved.agent!, model: "google-vertex/gemini-3.8-flash", thinking: "xhigh" },
+					},
+					agentName: "research",
+					task: "check thinking",
+					options: { invocation },
+				});
+				assert.equal(customThinkingRes.status, "completed");
+				const customThinkingArgs = JSON.parse(fs.readFileSync(argCapture, "utf8")) as string[];
+				assert.equal(customThinkingArgs[customThinkingArgs.indexOf("--model") + 1], "google-vertex/gemini-3.8-flash");
+				assert.equal(customThinkingArgs[customThinkingArgs.indexOf("--thinking") + 1], "xhigh");
+
+				const customModelOnlyRes = await runSingleAgent({
+					pi,
+					dispatchDefaults: { model: "google-vertex/gemini-4-argon", thinkingLevel: "low", contextTrusted: true },
+					resolvedAgent: {
+						...resolved,
+						agent: { ...resolved.agent!, model: "google-vertex/gemini-3.8-flash", thinking: undefined },
+					},
+					agentName: "research",
+					task: "check model only",
+					options: { invocation },
+				});
+				assert.equal(customModelOnlyRes.status, "completed");
+				const customModelOnlyArgs = JSON.parse(fs.readFileSync(argCapture, "utf8")) as string[];
+				assert.equal(customModelOnlyArgs[customModelOnlyArgs.indexOf("--model") + 1], "google-vertex/gemini-3.8-flash");
+				assert.ok(!customModelOnlyArgs.includes("--thinking"));
+
 				// Abort with inherited-stdio grandchild
 				const inheritPidFile = path.join(tmp, "gc-inherit.pid");
 				const abortCtrl = new AbortController();

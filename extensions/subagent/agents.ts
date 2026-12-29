@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { CONFIG_DIR_NAME, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 
 export type AgentScope = "user" | "project" | "both";
@@ -14,6 +15,7 @@ export interface AgentConfig {
 	description: string;
 	tools?: string[];
 	model?: string;
+	thinking?: ThinkingLevel;
 	systemPrompt: string;
 	source: "user" | "project";
 	filePath: string;
@@ -42,6 +44,7 @@ const MAX_AGENT_FILES = 64;
 const VALID_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const VALID_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/;
 const VALID_TOOL_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 export function isAgentScope(value: unknown): value is AgentScope {
 	return value === "user" || value === "project" || value === "both";
@@ -71,6 +74,7 @@ type AgentFrontmatter = {
 	description?: unknown;
 	tools?: unknown;
 	model?: unknown;
+	thinking?: unknown;
 };
 
 /**
@@ -101,6 +105,16 @@ function parseModel(value: unknown): { model?: string; invalid?: boolean } {
 	const trimmed = value.trim();
 	if (!trimmed) return {};
 	return VALID_MODEL_RE.test(trimmed) ? { model: trimmed } : { invalid: true };
+}
+
+function parseThinking(value: unknown): { thinking?: ThinkingLevel; invalid?: boolean } {
+	if (value === undefined || value === null) return {};
+	if (typeof value !== "string") return { invalid: true };
+	const trimmed = value.trim();
+	if (!trimmed) return {};
+	return (VALID_THINKING_LEVELS as readonly string[]).includes(trimmed)
+		? { thinking: trimmed as ThinkingLevel }
+		: { invalid: true };
 }
 
 function isRealDirectory(p: string, allowSymlink: boolean): boolean {
@@ -198,7 +212,8 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 		}
 		const parsedTools = parseToolList(frontmatter.tools);
 		const parsedModel = parseModel(frontmatter.model);
-		if (parsedTools.invalid || parsedModel.invalid) {
+		const parsedThinking = parseThinking(frontmatter.thinking);
+		if (parsedTools.invalid || parsedModel.invalid || parsedThinking.invalid) {
 			continue;
 		}
 		// Project-local agents that omit `tools:` default to read-only tools instead of inheriting bash/write/codemode.
@@ -209,6 +224,7 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 			description: frontmatter.description,
 			tools,
 			model: parsedModel.model,
+			thinking: parsedThinking.thinking,
 			systemPrompt: body,
 			source,
 			filePath,

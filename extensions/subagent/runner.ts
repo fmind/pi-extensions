@@ -214,7 +214,8 @@ export async function runSingleAgent({
 	}
 	const model = agent.model ?? dispatchDefaults.model;
 	if (model) args.push("--model", model);
-	if (!agent.model && dispatchDefaults.thinkingLevel) args.push("--thinking", dispatchDefaults.thinkingLevel);
+	const thinkingLevel = agent.thinking ?? (agent.model ? undefined : dispatchDefaults.thinkingLevel);
+	if (thinkingLevel) args.push("--thinking", thinkingLevel);
 	if (agent.tools && agent.tools.length > 0) {
 		args.push("--tools", agent.tools.join(","));
 	}

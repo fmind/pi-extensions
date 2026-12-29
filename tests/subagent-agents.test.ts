@@ -167,10 +167,27 @@ describe("subagent discovery and validation", () => {
 					"  - read",
 					"  - grep",
 					"model:",
+					"thinking:",
 					"---",
 					"Review carefully.",
 					"",
 				].join("\n"),
+			);
+			fs.writeFileSync(
+				path.join(userAgents, "thinking-reviewer.md"),
+				"---\nname: thinking-reviewer\ndescription: think\nthinking: high\n---\nbody\n",
+			);
+			fs.writeFileSync(
+				path.join(userAgents, "bad-thinking.md"),
+				"---\nname: bad-thinking\ndescription: invalid\nthinking: ultra\n---\nbody\n",
+			);
+			fs.writeFileSync(
+				path.join(userAgents, "bad-bool-thinking.md"),
+				"---\nname: bad-bool-thinking\ndescription: invalid\nthinking: true\n---\nbody\n",
+			);
+			fs.writeFileSync(
+				path.join(userAgents, "bad-flag-thinking.md"),
+				"---\nname: bad-flag-thinking\ndescription: invalid\nthinking: --no-mcp\n---\nbody\n",
 			);
 			fs.writeFileSync(
 				path.join(userAgents, "cf-worker.md"),
@@ -197,7 +214,15 @@ describe("subagent discovery and validation", () => {
 				const loaded = discovered.find((a) => a.name === "supagent-reviewer");
 				assert.ok(loaded, "expected supagents-style agent with bare model: null to load");
 				assert.equal(loaded.model, undefined);
+				assert.equal(loaded.thinking, undefined);
 				assert.equal(loaded.contentSha256, undefined);
+				assert.equal(discovered.find((a) => a.name === "thinking-reviewer")?.thinking, "high");
+				assert.equal(
+					discovered.some(
+						(a) => a.name === "bad-thinking" || a.name === "bad-bool-thinking" || a.name === "bad-flag-thinking",
+					),
+					false,
+				);
 				assert.deepEqual(loaded.tools, ["read", "grep"]);
 				assert.match(loaded.description, /failure-mode hazards/);
 				assert.equal(

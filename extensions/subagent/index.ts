@@ -178,7 +178,8 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 				const toolsLabel = agent.tools?.length ? agent.tools.join(", ") : "default";
 				const mcpLabel = agent.tools?.some((t) => t.startsWith("mcp__")) ? "enabled" : "disabled";
 				const modelLabel = agent.model ?? "inherit";
-				return `- ${sanitizeTerminalText(agent.name, true)}${shadowNote}: ${sanitizeTerminalText(realPath, true)} (tools: ${sanitizeTerminalText(toolsLabel, true)}; model: ${sanitizeTerminalText(modelLabel, true)}; mcp: ${mcpLabel})`;
+				const thinkingLabel = agent.thinking ? `; thinking: ${agent.thinking}` : "";
+				return `- ${sanitizeTerminalText(agent.name, true)}${shadowNote}: ${sanitizeTerminalText(realPath, true)} (tools: ${sanitizeTerminalText(toolsLabel, true)}; model: ${sanitizeTerminalText(modelLabel, true)}${thinkingLabel}; mcp: ${mcpLabel})`;
 			})
 			.join("\n");
 		const approved = await ctx.ui.confirm(
@@ -374,7 +375,8 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 			const desc = sanitizeTerminalText(a.description, true);
 			const tools = a.tools?.length ? a.tools.join(", ") : "default";
 			const model = a.model ? `; model: ${sanitizeTerminalText(a.model, true)}` : "";
-			return `- ${name}: ${desc} (tools: ${tools}${model})`;
+			const thinking = a.thinking ? `; thinking: ${sanitizeTerminalText(a.thinking, true)}` : "";
+			return `- ${name}: ${desc} (tools: ${tools}${model}${thinking})`;
 		});
 		if (customAgents.length > MAX_PROMPT_USER_AGENTS) {
 			lines.push(`- (+${customAgents.length - MAX_PROMPT_USER_AGENTS} more user agents in ${CONFIG_DIR_NAME}/agents)`);
@@ -405,7 +407,8 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 			const formatLine = (agent: AgentConfig, tags: string[]): string => {
 				const toolsLabel = agent.tools?.length ? sanitizeTerminalText(agent.tools.join(", "), true) : "default";
 				const modelClause = agent.model ? ` [model: ${sanitizeTerminalText(agent.model, true)}]` : "";
-				return `- ${sanitizeTerminalText(agent.name, true)} (${tags.join(", ")}): ${toolsLabel}${modelClause}`;
+				const thinkingClause = agent.thinking ? ` [thinking: ${sanitizeTerminalText(agent.thinking, true)}]` : "";
+				return `- ${sanitizeTerminalText(agent.name, true)} (${tags.join(", ")}): ${toolsLabel}${modelClause}${thinkingClause}`;
 			};
 			const lines: string[] = [];
 			for (const agent of userAgents) {
