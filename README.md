@@ -66,7 +66,7 @@ After adding the pinned entry to `~/.pi/agent/settings.json`, restart `pi` to lo
 | `mise run format`                  | Format all sources and configs                                                   |
 | `mise run test`                    | Run native Node tests with coverage floors                                       |
 | `mise run all`                     | Lint, type-check, format-check, link-check, audit workflows, leak scan, and test |
-| `mise run upgrade`                 | Upgrade pinned mise tools, GitHub Actions SHAs, and dprint plugins               |
+| `mise run upgrade`                 | Upgrade GitHub Actions SHAs and dprint plugins                                   |
 
 ## Security
 

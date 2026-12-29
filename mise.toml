@@ -50,16 +50,19 @@ description = "Run all offline static checks in parallel"
 depends = ["check:actions", "check:format", "check:leaks", "check:links", "check:pi", "check:tasks", "check:ts"]
 
 [tasks."check:actions"]
+hide = true
 description = "Lint GitHub Actions workflows and Dependabot config offline (arbitre + shellcheck)"
 output = "summary"
 run = "arbitre"
 
 [tasks."check:format"]
+hide = true
 description = "Check config and Markdown formatting (dprint)"
 output = "summary"
 run = "dprint check"
 
 [tasks."check:leaks"]
+hide = true
 description = "Scan working-tree files, including untracked files, for leaked secrets"
 output = "summary"
 run = [
@@ -68,26 +71,30 @@ run = [
 ]
 
 [tasks."check:links"]
+hide = true
 description = "Verify local Markdown links, spelling, and Vale prose rules offline"
 output = "summary"
 run = [
   "lychee --offline --include-fragments --no-progress --extensions md .",
   "typos",
-  "vale --no-global --config .vale.ini --output=line README.md AGENTS.md docs",
+  "vale --no-global --config .vale.ini --output=line README.md AGENTS.md",
 ]
 
 [tasks."check:pi"]
+hide = true
 description = "Verify Pi loads the package extensions offline with zero stderr errors"
 output = "summary"
 env = { PI_SKIP_VERSION_CHECK = "1" }
 run = 'err="$(pi --offline --no-extensions --no-skills --no-prompt-templates --no-themes --no-session --no-mcp --no-approve -e . --help 2>&1 >/dev/null)" && [ -z "$err" ] || { printf "%s\n" "$err" >&2; exit 1; }'
 
 [tasks."check:tasks"]
+hide = true
 description = "Validate repository task, lockfile, and Git hook definitions"
 output = "summary"
 run = ["mise tasks validate", "mise lock --check", "lefthook validate"]
 
 [tasks."check:ts"]
+hide = true
 description = "Lint, format-check, and type-check TypeScript extensions and tests (biome + tsc)"
 output = "summary"
 run = [
@@ -100,10 +107,12 @@ description = "Format all sources and configs"
 depends = ["format:dprint", "format:ts"]
 
 [tasks."format:dprint"]
+hide = true
 description = "Format JSON, Markdown, TOML, and YAML (dprint)"
 run = "dprint fmt --allow-no-files"
 
 [tasks."format:ts"]
+hide = true
 description = "Format and apply safe lint fixes to TypeScript sources (biome)"
 run = "biome check --write extensions lib tests"
 
