@@ -77,12 +77,6 @@ if (taskArg.includes("SWAP_CWD_OUTSIDE")) {
   });
   process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "waiting" }] } }) + "\\n");
   setInterval(() => {}, 1000);
-} else if (taskArg.includes("EMIT_BIG")) {
-  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "x".repeat(52 * 1024) }] } }) + "\\n");
-} else if (taskArg.includes("CHECK_TAIL")) {
-  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "tail:" + taskArg.slice(-80) }] } }) + "\\n");
-} else if (taskArg.includes("EMIT_DOLLAR")) {
-  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "val=$& $1" }] } }) + "\\n");
 } else {
   process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "echo:" + taskArg }] } }) + "\\n");
 }
@@ -315,8 +309,8 @@ describe("subagent extension integration", () => {
 		}
 	});
 
-	it("enforces chain and parallel limits, preserves literal $&, truncates {previous}, and blocks cwd TOCTOU swaps", async () => {
-		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-chain-"));
+	it("enforces parallel limits, rejects invalid mode combinations, and blocks cwd TOCTOU swaps", async () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-parallel-"));
 		const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-out2-"));
 		try {
 			await withEnv({ PI_CODING_AGENT_DIR: path.join(tmp, "__empty_user_dir__") }, async () => {
@@ -325,10 +319,19 @@ describe("subagent extension integration", () => {
 				const fakePi = writeModesFakePi(tmp, swapTarget, outsideDir, path.join(tmp, "gc.pid"));
 				const { subagent } = setupExtension(fakePi);
 
-				const tooLongChain = Array.from({ length: 9 }, () => ({ agent: "research", task: "step" }));
-				const chainBlocked = await subagent.execute("1", { chain: tooLongChain }, undefined, undefined, makeCtx(tmp));
-				assert.equal(chainBlocked.isError, true);
-				assert.match(chainBlocked.content[0]?.text ?? "", /Too many chain steps/i);
+				const missingMode = await subagent.execute("0", {}, undefined, undefined, makeCtx(tmp));
+				assert.equal(missingMode.isError, true);
+				assert.match(missingMode.content[0]?.text ?? "", /Invalid parameters/i);
+
+				const bothModes = await subagent.execute(
+					"1",
+					{ agent: "research", task: "one", tasks: [{ agent: "research", task: "two" }] },
+					undefined,
+					undefined,
+					makeCtx(tmp),
+				);
+				assert.equal(bothModes.isError, true);
+				assert.match(bothModes.content[0]?.text ?? "", /Invalid parameters/i);
 
 				const tooManyParallel = Array.from({ length: 9 }, () => ({ agent: "research", task: "job" }));
 				const parallelBlocked = await subagent.execute(
@@ -341,94 +344,25 @@ describe("subagent extension integration", () => {
 				assert.equal(parallelBlocked.isError, true);
 				assert.match(parallelBlocked.content[0]?.text ?? "", /Too many parallel tasks/i);
 
-				const chainOk = await subagent.execute(
-					"3",
-					{
-						chain: [
-							{ agent: "research", task: "EMIT_DOLLAR" },
-							{ agent: "research", task: "next={previous}" },
-						],
-					},
-					undefined,
-					undefined,
-					makeCtx(tmp),
+				const toctouParallel = await withEnv({ PI_SUBAGENT_CONCURRENCY: "1" }, () =>
+					subagent.execute(
+						"3",
+						{
+							tasks: [
+								{ agent: "research", task: "SWAP_CWD_OUTSIDE" },
+								{ agent: "research", task: "should-not-spawn", cwd: "swap-sub" },
+							],
+						},
+						undefined,
+						undefined,
+						makeCtx(tmp),
+					),
 				);
-				assert.equal(chainOk.isError, undefined);
-				assert.match(chainOk.content[0]?.text ?? "", /next=val=\$& \$1/);
-
-				const chainTrunc = await subagent.execute(
-					"3b",
-					{
-						chain: [
-							{ agent: "research", task: "EMIT_BIG" },
-							{ agent: "research", task: "CHECK_TAIL {previous}" },
-						],
-					},
-					undefined,
-					undefined,
-					makeCtx(tmp),
-				);
-				assert.equal(chainTrunc.isError, undefined);
-				assert.match(chainTrunc.content[0]?.text ?? "", /\[Previous step output truncated: \d+ bytes omitted\.\]/);
-				assert.doesNotMatch(chainTrunc.content[0]?.text ?? "", /tool details/);
-
-				const chainFail = await subagent.execute(
-					"4",
-					{
-						chain: [
-							{ agent: "research", task: "FAIL_ME" },
-							{ agent: "research", task: "never-runs" },
-						],
-					},
-					undefined,
-					undefined,
-					makeCtx(tmp),
-				);
-				assert.equal(chainFail.isError, true);
-				assert.equal((chainFail.details as any).results.length, 1);
-
-				const chainTooBig = await subagent.execute(
-					"5",
-					{ chain: [{ agent: "research", task: "a".repeat(70 * 1024) }] },
-					undefined,
-					undefined,
-					makeCtx(tmp),
-				);
-				assert.equal(chainTooBig.isError, true);
-				assert.match(chainTooBig.content[0]?.text ?? "", /exceeds/i);
-
-				const chainAmp = await subagent.execute(
-					"5b",
-					{
-						chain: [
-							{ agent: "research", task: "EMIT_BIG" },
-							{ agent: "research", task: "{previous}".repeat(11_000) },
-						],
-					},
-					undefined,
-					undefined,
-					makeCtx(tmp),
-				);
-				assert.equal(chainAmp.isError, true);
-				assert.match(chainAmp.content[0]?.text ?? "", /exceeds/i);
-
-				const toctouChain = await subagent.execute(
-					"6",
-					{
-						chain: [
-							{ agent: "research", task: "SWAP_CWD_OUTSIDE" },
-							{ agent: "research", task: "should-not-spawn", cwd: "swap-sub" },
-						],
-					},
-					undefined,
-					undefined,
-					makeCtx(tmp),
-				);
-				assert.equal(toctouChain.isError, true);
-				assert.match(toctouChain.content[0]?.text ?? "", /no longer a real directory|changed or escaped workspace/i);
+				assert.equal(toctouParallel.isError, true);
+				assert.match(toctouParallel.content[0]?.text ?? "", /no longer a real directory|changed or escaped workspace/i);
 
 				const parallelRes = await subagent.execute(
-					"7",
+					"4",
 					{
 						tasks: [
 							{ agent: "research", task: "ok-one" },
@@ -451,7 +385,7 @@ describe("subagent extension integration", () => {
 	it("caps parallel concurrency for loopback baseUrl and local agent models using a barrier", async () => {
 		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-conc-"));
 		try {
-			await withEnv({ PI_CODING_AGENT_DIR: path.join(tmp, "agent") }, async () => {
+			await withEnv({ PI_CODING_AGENT_DIR: path.join(tmp, "agent"), PI_SUBAGENT_CONCURRENCY: undefined }, async () => {
 				const userAgentsDir = path.join(tmp, "agent", "agents");
 				fs.mkdirSync(userAgentsDir, { recursive: true });
 				fs.writeFileSync(

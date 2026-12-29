@@ -1,4 +1,4 @@
-// Ambient type declarations for Pi 1.11.0 extension hosts and Node built-ins checked via `tsc --noEmit`.
+// Ambient type declarations for Pi 1.12.0 extension hosts and Node built-ins checked via `tsc --noEmit`.
 
 declare namespace NodeJS {
 	type ProcessEnv = Record<string, string | undefined>;
@@ -213,7 +213,6 @@ declare module "node:zlib" {
 		on(event: string, listener: (...args: any[]) => void): this;
 		write(chunk: Uint8Array): boolean;
 		end(): void;
-		flush?(kind?: number, callback?: () => void): void;
 		destroy(error?: Error): this;
 	}
 	export function createGunzip(): ZlibTransform;

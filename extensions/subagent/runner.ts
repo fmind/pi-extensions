@@ -9,6 +9,7 @@ import * as path from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, getAgentDir, type JsonAgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import { truncateUtf8Bytes } from "../../lib/shared.ts";
 import { type ResolvedAgent, revalidateWorkspaceCwd } from "./agents.ts";
 import {
 	compactAssistantMessage,
@@ -17,7 +18,6 @@ import {
 	MAX_STORED_MESSAGES,
 	resolveSubagentTimeoutMs,
 	type SingleResult,
-	truncateUtf8Bytes,
 } from "./utils.ts";
 
 const POST_EXIT_CLOSE_GRACE_MS = 250;
@@ -45,7 +45,6 @@ export interface RunSingleAgentParams {
 	resolvedAgent: ResolvedAgent;
 	agentName: string;
 	task: string;
-	step?: number;
 	signal?: AbortSignal;
 	onProgress?: (result: SingleResult) => void;
 	options?: RunAgentOptions;
@@ -177,22 +176,20 @@ export async function runSingleAgent({
 	resolvedAgent,
 	agentName,
 	task,
-	step,
 	signal,
 	onProgress,
 	options = {},
 }: RunSingleAgentParams): Promise<SingleResult> {
 	if (signal?.aborted) {
-		return createResult(agentName, task, "aborted", { step, errorMessage: "Subagent was aborted before starting" });
+		return createResult(agentName, task, "aborted", { errorMessage: "Subagent was aborted before starting" });
 	}
 	if (resolvedAgent.cwdError) {
-		return createResult(agentName, task, "failed", { step, errorMessage: resolvedAgent.cwdError });
+		return createResult(agentName, task, "failed", { errorMessage: resolvedAgent.cwdError });
 	}
 	const agent = resolvedAgent.agent;
 	if (!agent) {
 		const available = resolvedAgent.available.map((candidate) => `"${candidate.name}"`).join(", ") || "none";
 		return createResult(agentName, task, "failed", {
-			step,
 			errorMessage: `Unknown agent: "${agentName}". Available agents: ${available}.`,
 		});
 	}
@@ -234,7 +231,7 @@ export async function runSingleAgent({
 			/* ignore */
 		}
 	};
-	const currentResult = createResult(agentName, task, "running", { agentSource: agent.source, model, step });
+	const currentResult = createResult(agentName, task, "running", { agentSource: agent.source, model });
 	const emitUpdate = () => {
 		try {
 			onProgress?.(currentResult);

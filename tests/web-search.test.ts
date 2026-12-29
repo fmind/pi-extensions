@@ -30,7 +30,7 @@ function setupWebSearch(options: WebSearchClientOptions, appendUsage: ExtensionA
 		},
 	} as unknown as ExtensionAPI;
 	webSearchExtension(pi, options);
-	return { hooks, webSearch: tools.get("web_search")!, webFetch: tools.get("web_fetch")! };
+	return { hooks, webSearch: tools.get("web_search")! };
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -84,7 +84,7 @@ describe("web-search helpers, auth, caching, and rendering", () => {
 			ANTIGRAVITY_CLOUD_PROJECT: "ignored-agy-project",
 		};
 		let fetchImpl: typeof fetch = async () => jsonResponse({});
-		const { hooks, webSearch, webFetch } = setupWebSearch({
+		const { hooks, webSearch } = setupWebSearch({
 			env,
 			adcPath: "/nonexistent/adc.json",
 			execFn: async (_cmd, args) => {
@@ -104,12 +104,6 @@ describe("web-search helpers, auth, caching, and rendering", () => {
 			idempotentHint: true,
 			openWorldHint: true,
 		});
-		assert.deepEqual(webFetch.annotations, webSearch.annotations);
-
-		assert.equal(
-			(await webFetch.execute("1", { url: "not-a-url" }, undefined, undefined, makeCtx("/tmp"))).isError,
-			true,
-		);
 
 		const missingCreds = await webSearch.execute("2", { query: "pi" }, undefined, undefined, makeCtx("/tmp"));
 		assert.equal(missingCreds.isError, true);
@@ -245,6 +239,7 @@ describe("web-search helpers, auth, caching, and rendering", () => {
 			assert.equal(tokenCalls, 2);
 			assert.equal(seenHeaders[1]?.Authorization, "Bearer tok-2");
 			assert.equal((ok.details as any).sourceCount, 1);
+			assert.equal((ok.structuredContent as any).sources[0].title, "Pi [Docs\\] line2");
 			assert.doesNotMatch(ok.content[0]?.text ?? "", /\x1b|javascript:|Duplicate/);
 			assert.match(ok.content[0]?.text ?? "", /\[Pi \\\[Docs\\\\\\\] line2\]\(https:\/\/pi\.dev\/docs%28v1%29\)/);
 			assert.equal(usageRecords.length, 1);
@@ -522,10 +517,33 @@ describe("web-search helpers, auth, caching, and rendering", () => {
 		assert.doesNotMatch(sourcesText, /0 bytes omitted|Dropped Huge URI/);
 		assert.equal((sourcesRes.structuredContent as any).sources.length, 1);
 		assert.equal((sourcesRes.structuredContent as any).sources[0].title.length, 200);
+
+		// When >10 sources are returned, details.sourceCount matches the capped visible/structured list
+		const { webSearch: manySources } = setupWebSearch({
+			env: { GEMINI_API_KEY: "k" },
+			adcPath: "/nonexistent/adc.json",
+			fetchFn: async () =>
+				jsonResponse({
+					candidates: [
+						{
+							content: { parts: [{ text: "Many sources." }] },
+							groundingMetadata: {
+								groundingChunks: Array.from({ length: 14 }, (_, i) => ({
+									web: { uri: `https://pi.dev/doc-${i}`, title: `Doc ${i}` },
+								})),
+							},
+						},
+					],
+				}),
+		});
+		const manyRes = await manySources.execute("t3", { query: "many" }, undefined, undefined, makeCtx("/tmp"));
+		assert.equal(manyRes.isError, undefined);
+		assert.equal((manyRes.structuredContent as any).sources.length, 10);
+		assert.equal((manyRes.details as any).sourceCount, 10);
 	});
 
 	it("renders sanitized domain filters, partial states, context.isError, reused components, and clipped errors", () => {
-		const { webSearch, webFetch } = setupWebSearch({});
+		const { webSearch } = setupWebSearch({});
 		const firstCall = webSearch.renderCall!(undefined, THEME);
 		assert.match(firstCall.text, /\.\.\./);
 		const reusedCall = webSearch.renderCall!({ query: "q", domain: "site: docs.python.org/3/library" }, THEME, {
@@ -534,7 +552,6 @@ describe("web-search helpers, auth, caching, and rendering", () => {
 		});
 		assert.equal(reusedCall, firstCall);
 		assert.match(reusedCall.text, /q \(site:docs\.python\.org\)/);
-		assert.match(webFetch.renderCall!(undefined, THEME).text, /\.\.\./);
 		assert.doesNotMatch(webSearch.renderCall!({ query: "q", domain: "not_a_domain" }, THEME).text, /site:/);
 		assert.doesNotMatch(
 			webSearch.renderCall!({ query: "q\x1b]8;;https://evil.test\x07x\x1b]8;;\x07" }, THEME).text,
@@ -549,14 +566,6 @@ describe("web-search helpers, auth, caching, and rendering", () => {
 			/searching\.\.\./,
 		);
 		assert.match(
-			webFetch.renderResult!(
-				{ content: [{ type: "text", text: "" }], details: {} },
-				{ expanded: false, isPartial: true },
-				THEME,
-			).text,
-			/fetching\.\.\./,
-		);
-		assert.match(
 			webSearch.renderResult!(
 				{ content: [{ type: "text", text: "blocked" }], details: { sourceCount: 2, backend: "vertex" } },
 				{ expanded: false },
@@ -566,8 +575,8 @@ describe("web-search helpers, auth, caching, and rendering", () => {
 			/search failed/,
 		);
 		assert.doesNotMatch(
-			webFetch.renderResult!(
-				{ content: [{ type: "text", text: "\x1b[31mhi\x1b[0m" }], details: { chars: 2 } },
+			webSearch.renderResult!(
+				{ content: [{ type: "text", text: "\x1b[31mhi\x1b[0m" }], details: { sourceCount: 1, backend: "vertex" } },
 				{ expanded: true },
 				THEME,
 			).text,
@@ -582,18 +591,18 @@ describe("web-search helpers, auth, caching, and rendering", () => {
 			keyCtx,
 		);
 		assert.match(collapsedOk.text, /2 sources · vertex:global\/g \(alt\+o to expand\)/);
-		const collapsedErr = webFetch.renderResult!(
+		const collapsedErr = webSearch.renderResult!(
 			{
-				content: [{ type: "text", text: "web_fetch failed: HTTP 404\x1b[31m\nsecond line" }],
-				details: { error: "http_error" },
+				content: [{ type: "text", text: "web_search failed (500): boom\x1b[31m\nsecond line" }],
+				details: { status: 500 },
 				isError: true,
 			},
 			{ expanded: false },
 			THEME,
 			keyCtx,
 		);
-		assert.match(collapsedErr.text, /fetch failed/);
-		assert.match(collapsedErr.text, /web_fetch failed: HTTP 404/);
+		assert.match(collapsedErr.text, /search failed/);
+		assert.match(collapsedErr.text, /web_search failed \(500\): boom/);
 		assert.match(collapsedErr.text, /\(alt\+o to expand\)/);
 		assert.doesNotMatch(collapsedErr.text, /\x1b/);
 	});

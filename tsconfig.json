@@ -17,6 +17,7 @@
   },
   "include": [
     "extensions/**/*.ts",
+    "lib/**/*.ts",
     "tests/**/*.ts"
   ]
 }

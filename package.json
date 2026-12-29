@@ -1,7 +1,7 @@
 {
   "name": "pi-extensions",
   "version": "0.1.0",
-  "description": "Personal Pi coding agent extensions (notify, subagent, web-search)",
+  "description": "Personal Pi coding agent extensions (notify, subagent, web-fetch, web-search)",
   "keywords": [
     "pi-package",
     "pi-extension"
@@ -24,6 +24,7 @@
     "extensions": [
       "./extensions/notify.ts",
       "./extensions/subagent/index.ts",
+      "./extensions/web-fetch/index.ts",
       "./extensions/web-search/index.ts"
     ]
   }

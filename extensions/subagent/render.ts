@@ -13,7 +13,7 @@ import {
 	type ToolRenderContext,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
-import { formatErrorPreview, formatExpandHint, sanitizeTerminalText, sliceSafe } from "../shared.ts";
+import { formatErrorPreview, formatExpandHint, renderText, sanitizeTerminalText, sliceSafe } from "../../lib/shared.ts";
 import type { AgentScope } from "./agents.ts";
 import {
 	formatFailureStatus,
@@ -35,7 +35,6 @@ interface SubagentCallArgs {
 	agent?: unknown;
 	task?: unknown;
 	tasks?: Array<{ agent?: unknown; task?: unknown; cwd?: unknown }>;
-	chain?: Array<{ agent?: unknown; task?: unknown; cwd?: unknown }>;
 	agentScope?: AgentScope;
 }
 
@@ -45,14 +44,6 @@ function asString(value: unknown, fallback = ""): string {
 
 function safeLine(value: unknown, fallback = ""): string {
 	return sanitizeTerminalText(asString(value), true) || fallback;
-}
-
-function renderText(lastComponent: unknown, text: string): Text {
-	if (lastComponent instanceof Text && typeof lastComponent.setText === "function") {
-		lastComponent.setText(text);
-		return lastComponent;
-	}
-	return new Text(text, 0, 0);
 }
 
 function formatDuration(durationMs: number | undefined): string {
@@ -255,10 +246,13 @@ function appendToolCalls(container: Container, items: DisplayItem[], theme: Rend
 	}
 }
 
-function renderExpandedMulti(
+function parallelHeading(r: SingleResult, theme: RenderTheme): string {
+	return `${theme.fg("muted", "─── ") + theme.fg("accent", sanitizeTerminalText(r.agent, true))} ${resultIcon(r, theme)}`;
+}
+
+function renderExpandedParallel(
 	headerLine: string,
 	results: SingleResult[],
-	heading: (r: SingleResult) => string,
 	theme: RenderTheme,
 	durationMs?: number,
 ): Container {
@@ -270,7 +264,7 @@ function renderExpandedMulti(
 		const displayItems = getDisplayItems(r.messages);
 		const finalOutput = sanitizeTerminalText(getFinalOutput(r.messages)).trim();
 		container.addChild(new Spacer(1));
-		container.addChild(new Text(heading(r), 0, 0));
+		container.addChild(new Text(parallelHeading(r, theme), 0, 0));
 		container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", sanitizeTerminalText(r.task)), 0, 0));
 		appendDiagnostics(container, r, theme);
 		appendToolCalls(container, displayItems, theme);
@@ -290,10 +284,9 @@ function renderExpandedMulti(
 	return container;
 }
 
-function renderCollapsedMulti(
+function renderCollapsedParallel(
 	headerLine: string,
 	results: SingleResult[],
-	heading: (r: SingleResult) => string,
 	options: { expanded: boolean; showUsage: boolean; expandHint?: string; lastComponent?: unknown; durationMs?: number },
 	theme: RenderTheme,
 ): Text {
@@ -301,7 +294,7 @@ function renderCollapsedMulti(
 	for (const r of results) {
 		const displayItems = getDisplayItems(r.messages);
 		const failed = isFailedResult(r);
-		text += `\n\n${heading(r)}`;
+		text += `\n\n${parallelHeading(r, theme)}`;
 		if (displayItems.length > 0) {
 			text += `\n${renderDisplayItems(displayItems, options.expanded, theme, COLLAPSED_MULTI_ITEM_COUNT).text}`;
 			if (failed) text += `\n${theme.fg("error", formatErrorPreview(getFailureSummary(r)).preview)}`;
@@ -321,28 +314,6 @@ function renderCollapsedMulti(
 	return renderText(options.lastComponent, text);
 }
 
-function renderCallPreviewList(
-	modeLabel: string,
-	items: Array<{ agent?: unknown; task?: unknown }>,
-	scope: string,
-	numbered: boolean,
-	theme: RenderTheme,
-	lastComponent?: unknown,
-): Text {
-	let text =
-		theme.fg("toolTitle", theme.bold("subagent ")) + theme.fg("accent", modeLabel) + theme.fg("muted", ` [${scope}]`);
-	for (let i = 0; i < Math.min(items.length, 3); i++) {
-		const item = items[i];
-		const rawTask = safeLine(item?.task);
-		const cleanTask = numbered ? rawTask.replace(/\{previous\}/g, "").trim() : rawTask;
-		const preview = cleanTask.length > 40 ? `${sliceSafe(cleanTask, 40)}...` : cleanTask;
-		const prefix = numbered ? `${theme.fg("muted", `${i + 1}.`)} ` : "";
-		text += `\n  ${prefix}${theme.fg("accent", safeLine(item?.agent, "..."))}${theme.fg("dim", ` ${preview}`)}`;
-	}
-	if (items.length > 3) text += `\n  ${theme.fg("muted", `... +${items.length - 3} more`)}`;
-	return renderText(lastComponent, text);
-}
-
 export function renderSubagentCall(
 	args: SubagentCallArgs | undefined,
 	theme: RenderTheme,
@@ -350,25 +321,19 @@ export function renderSubagentCall(
 ): Text {
 	const safeArgs = args && typeof args === "object" ? args : {};
 	const scope = safeLine(safeArgs.agentScope, "user");
-	if (Array.isArray(safeArgs.chain) && safeArgs.chain.length > 0) {
-		return renderCallPreviewList(
-			`chain (${safeArgs.chain.length} steps)`,
-			safeArgs.chain,
-			scope,
-			true,
-			theme,
-			context?.lastComponent,
-		);
-	}
 	if (Array.isArray(safeArgs.tasks) && safeArgs.tasks.length > 0) {
-		return renderCallPreviewList(
-			`parallel (${safeArgs.tasks.length} tasks)`,
-			safeArgs.tasks,
-			scope,
-			false,
-			theme,
-			context?.lastComponent,
-		);
+		let text =
+			theme.fg("toolTitle", theme.bold("subagent ")) +
+			theme.fg("accent", `parallel (${safeArgs.tasks.length} tasks)`) +
+			theme.fg("muted", ` [${scope}]`);
+		for (let i = 0; i < Math.min(safeArgs.tasks.length, 3); i++) {
+			const item = safeArgs.tasks[i];
+			const task = safeLine(item?.task);
+			const preview = task.length > 40 ? `${sliceSafe(task, 40)}...` : task;
+			text += `\n  ${theme.fg("accent", safeLine(item?.agent, "..."))}${theme.fg("dim", ` ${preview}`)}`;
+		}
+		if (safeArgs.tasks.length > 3) text += `\n  ${theme.fg("muted", `... +${safeArgs.tasks.length - 3} more`)}`;
+		return renderText(context?.lastComponent, text);
 	}
 	const agentName = safeLine(safeArgs.agent, "...");
 	const task = safeLine(safeArgs.task);
@@ -449,34 +414,6 @@ export function renderSubagentResult(
 		return renderText(context?.lastComponent, text);
 	}
 
-	if (details.mode === "chain") {
-		const successCount = details.results.filter((r) => r.status === "completed").length;
-		const hasActive = details.results.some((r) => r.status === "pending" || r.status === "running");
-		let icon = theme.fg("error", "✗");
-		if (hasActive) icon = theme.fg("warning", "⏳");
-		else if (successCount === details.results.length) icon = theme.fg("success", "✓");
-		const headerLine = `${icon} ${theme.fg("toolTitle", theme.bold("chain "))}${theme.fg("accent", `${successCount}/${details.results.length} steps`)}`;
-		const heading = (r: SingleResult) =>
-			`${theme.fg("muted", `─── Step ${r.step}: `) + theme.fg("accent", sanitizeTerminalText(r.agent, true))} ${resultIcon(r, theme)}`;
-
-		if (expanded && !hasActive) {
-			return renderExpandedMulti(headerLine, details.results, heading, theme, context?.durationMs);
-		}
-		return renderCollapsedMulti(
-			headerLine,
-			details.results,
-			heading,
-			{
-				expanded,
-				showUsage: !hasActive,
-				expandHint: expanded ? undefined : expandHint,
-				lastComponent: context?.lastComponent,
-				durationMs: hasActive ? undefined : context?.durationMs,
-			},
-			theme,
-		);
-	}
-
 	if (details.mode === "parallel") {
 		const running = details.results.filter((r) => r.status === "running").length;
 		const pending = details.results.filter((r) => r.status === "pending").length;
@@ -491,16 +428,13 @@ export function renderSubagentResult(
 			? `${successCount + failCount}/${details.results.length} done, ${running} running, ${pending} pending`
 			: `${successCount}/${details.results.length} tasks`;
 		const headerLine = `${icon} ${theme.fg("toolTitle", theme.bold("parallel "))}${theme.fg("accent", status)}`;
-		const heading = (r: SingleResult) =>
-			`${theme.fg("muted", "─── ") + theme.fg("accent", sanitizeTerminalText(r.agent, true))} ${resultIcon(r, theme)}`;
 
 		if (expanded && !isRunning) {
-			return renderExpandedMulti(headerLine, details.results, heading, theme, context?.durationMs);
+			return renderExpandedParallel(headerLine, details.results, theme, context?.durationMs);
 		}
-		return renderCollapsedMulti(
+		return renderCollapsedParallel(
 			headerLine,
 			details.results,
-			heading,
 			{
 				expanded,
 				showUsage: !isRunning,

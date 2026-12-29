@@ -13,8 +13,7 @@ import {
 	type ExtensionContext,
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
-import { sanitizeTerminalText, sliceSafe, toolError } from "../shared.ts";
-import { raceWithAbort } from "./ssrf.ts";
+import { raceWithAbort, sanitizeTerminalText, sliceSafe, toolError, truncateUtf8Bytes } from "../../lib/shared.ts";
 
 const DEFAULT_MODEL = "gemini-3.8-flash";
 const DEFAULT_SEARCH_TIMEOUT_MS = 30_000;
@@ -108,6 +107,10 @@ export function sanitizeDomainFilter(raw: string | undefined): string | undefine
 	return DOMAIN_RE.test(candidate) ? candidate.toLowerCase() : undefined;
 }
 
+function escapeMarkdownLabel(value: string): string {
+	return value.replace(/\\/g, "\\\\").replace(/\[/g, "\\[").replace(/\]/g, "\\]");
+}
+
 function sanitizeCitation(title: string | undefined, rawUri: string): { title: string; uri: string } | null {
 	let parsed: URL;
 	try {
@@ -118,10 +121,7 @@ function sanitizeCitation(title: string | undefined, rawUri: string): { title: s
 	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
 	const safeUri = parsed.toString().replace(/\(/g, "%28").replace(/\)/g, "%29");
 	if (Buffer.byteLength(safeUri, "utf8") > MAX_CITATION_URI_BYTES) return null;
-	const safeTitle = sliceSafe(sanitizeTerminalText(title || safeUri, true), MAX_CITATION_TITLE_CHARS)
-		.replace(/\\/g, "\\\\")
-		.replace(/\[/g, "\\[")
-		.replace(/\]/g, "\\]");
+	const safeTitle = sliceSafe(sanitizeTerminalText(title || safeUri, true), MAX_CITATION_TITLE_CHARS);
 	return { title: safeTitle || safeUri, uri: safeUri };
 }
 
@@ -162,24 +162,6 @@ function computeTokenCost(tokens: number, ratePerMillion: unknown): number {
 	if (typeof ratePerMillion !== "number" || !Number.isFinite(ratePerMillion) || ratePerMillion <= 0) return 0;
 	const cost = (tokens * ratePerMillion) / 1_000_000;
 	return Number.isFinite(cost) ? cost : 0;
-}
-
-function truncateAnswerBytes(output: string, maxBytes: number): { text: string; omitted: number } {
-	const byteLength = Buffer.byteLength(output, "utf8");
-	if (byteLength <= maxBytes) return { text: output, omitted: 0 };
-	let lo = 0;
-	let hi = Math.min(output.length, maxBytes);
-	while (lo < hi) {
-		const mid = (lo + hi + 1) >> 1;
-		if (Buffer.byteLength(output.slice(0, mid), "utf8") <= maxBytes) lo = mid;
-		else hi = mid - 1;
-	}
-	if (lo > 0) {
-		const lastCode = output.charCodeAt(lo - 1);
-		if (lastCode >= 0xd800 && lastCode <= 0xdbff) lo -= 1;
-	}
-	const text = output.slice(0, lo);
-	return { text, omitted: byteLength - Buffer.byteLength(text, "utf8") };
 }
 
 async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
@@ -475,17 +457,17 @@ export function createWebSearchRunner(pi: ExtensionAPI, options: WebSearchClient
 
 			const queries = candidate?.groundingMetadata?.webSearchQueries ?? [];
 			const visibleSources: Array<{ title: string; uri: string }> = [];
+			const sourceLines: string[] = [];
 			let sourcesBytes = Buffer.byteLength("\n\nSources:", "utf8");
 			for (const src of sources.slice(0, 10)) {
-				const lineBytes = Buffer.byteLength(`\n- [${src.title}](${src.uri})`, "utf8");
+				const line = `- [${escapeMarkdownLabel(src.title)}](${src.uri})`;
+				const lineBytes = Buffer.byteLength(`\n${line}`, "utf8");
 				if (sourcesBytes + lineBytes > MAX_SOURCES_BYTES) break;
 				visibleSources.push(src);
+				sourceLines.push(line);
 				sourcesBytes += lineBytes;
 			}
-			const sourcesBlock =
-				visibleSources.length > 0
-					? ["", "", "Sources:", ...visibleSources.map((src) => `- [${src.title}](${src.uri})`)].join("\n")
-					: "";
+			const sourcesBlock = sourceLines.length > 0 ? ["", "", "Sources:", ...sourceLines].join("\n") : "";
 			const fullText = `${answer}${sourcesBlock}`;
 			let boundedAnswer = answer;
 			let finalText = fullText;
@@ -500,7 +482,7 @@ export function createWebSearchRunner(pi: ExtensionAPI, options: WebSearchClient
 						const omitted = Math.max(0, Buffer.byteLength(answer, "utf8") - head.outputBytes);
 						boundedAnswer = `${head.content}\n\n[Output truncated: ${omitted} bytes omitted.]`;
 					} else {
-						const clipped = truncateAnswerBytes(answer, maxAnswerBytes);
+						const clipped = truncateUtf8Bytes(answer, maxAnswerBytes);
 						boundedAnswer =
 							clipped.omitted > 0
 								? `${clipped.text}\n\n[Output truncated: ${clipped.omitted} bytes omitted.]`
@@ -562,7 +544,7 @@ export function createWebSearchRunner(pi: ExtensionAPI, options: WebSearchClient
 				details: {
 					query: params.query,
 					queries,
-					sourceCount: sources.length,
+					sourceCount: visibleSources.length,
 					backend,
 				},
 				structuredContent: structured,

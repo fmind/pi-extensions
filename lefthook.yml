@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://json.schemastore.org/lefthook.json
+# yaml-language-server: $schema=https://www.schemastore.org/lefthook.json
 # Docs: https://lefthook.dev/configuration/
 
 glob_matcher: doublestar
@@ -6,20 +6,29 @@ output: [summary, failure, execution_out]
 
 pre-commit:
   jobs:
-    - name: format docs and config
-      glob: "**/*.{json,jsonc,md,toml,yaml,yml}"
-      run: dprint fmt --allow-no-files -- {staged_files}
-      stage_fixed: true
-    - name: format TypeScript
-      glob: "**/*.ts"
-      run: biome check --write --no-errors-on-unmatched -- {staged_files}
-      stage_fixed: true
-    - name: check leaks (staged)
-      run: betterleaks fs --config .betterleaks.toml -l warn --redact=100 --no-banner -- {staged_files}
+    - name: format
+      group:
+        parallel: true
+        jobs:
+          - name: docs and configs
+            glob: "**/*.{json,jsonc,md,toml,yaml,yml}"
+            run: dprint fmt --allow-no-files -- {staged_files}
+            stage_fixed: true
+          - name: TypeScript
+            glob: "**/*.ts"
+            run: biome check --write --no-errors-on-unmatched -- {staged_files}
+            stage_fixed: true
+    - name: check
+      group:
+        parallel: true
+        jobs:
+          - name: leaks
+            run: betterleaks fs --config .betterleaks.toml -l warn --redact=100 --no-banner -- {staged_files}
 
 pre-push:
+  piped: true
   jobs:
-    - name: static checks
+    - name: check
       run: mise run check
     - name: test
       run: mise run test

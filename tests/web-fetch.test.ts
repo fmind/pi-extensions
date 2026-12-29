@@ -3,9 +3,28 @@ import { EventEmitter } from "node:events";
 import type * as https from "node:https";
 import { describe, it } from "node:test";
 import * as zlib from "node:zlib";
-import { executeWebFetch, fetchPinnedHttps } from "../extensions/web-search/fetch.ts";
-import { htmlToReadableText } from "../extensions/web-search/html.ts";
-import { isPrivateHost, resolvePublicHttpsTarget } from "../extensions/web-search/ssrf.ts";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { executeWebFetch, fetchPinnedHttps, type WebFetchOptions } from "../extensions/web-fetch/fetch.ts";
+import { htmlToReadableText } from "../extensions/web-fetch/html.ts";
+import webFetchExtension from "../extensions/web-fetch/index.ts";
+import { isPrivateHost, resolvePublicHttpsTarget } from "../extensions/web-fetch/ssrf.ts";
+import { makeCtx, THEME } from "./helpers.ts";
+
+function setupWebFetch(options: WebFetchOptions = {}) {
+	const tools = new Map<string, ToolDefinition>();
+	const hooks: string[] = [];
+	const pi = {
+		on(event: string) {
+			hooks.push(event);
+			return () => {};
+		},
+		registerTool(tool: ToolDefinition) {
+			tools.set(tool.name, tool);
+		},
+	} as unknown as ExtensionAPI;
+	webFetchExtension(pi, options);
+	return { hooks, webFetch: tools.get("web_fetch")! };
+}
 
 function makeMockRequest(
 	handler: (opts: https.RequestOptions) => {
@@ -141,6 +160,11 @@ describe("web-fetch SSRF, HTML, encoding, and pinning", () => {
 			'<!a="><template><p class="a">bogus-bang hidden</p></template>',
 			"<!--><template><!-- --><p>empty-comment hidden</p></template>",
 			"<script><!--<script></script>-->double-esc hidden</script>",
+			"<script><!--<script\f>var s='</script>formfeed hidden';--></script>",
+			"<svg><![CDATA[ > </svg>cdata hidden ]]></svg>",
+			"<iframe><p>iframe hidden</p><script>iframe script</script></iframe>",
+			"<noembed>noembed hidden</noembed>",
+			"<noframes>noframes hidden</noframes>",
 			'<script></script a=">end-quote hidden"></script>',
 			"<template/><p>non-void hidden</p></template>",
 			"<noscript/><p>noscript hidden</p></noscript>",
@@ -157,10 +181,52 @@ describe("web-fetch SSRF, HTML, encoding, and pinning", () => {
 			"Title\nQuoted\nVisible\nAfterAttrSvg\nAfterBoolSvg\nAfterNestedSvg\nOBrien if x < 5, it's ok\nA &lt; B &#39; 'ok' 'x' 'y' — \"z\"\nAfter",
 		);
 
+		for (const cloaked of [
+			"<script><!--><script></script><style></script>short-esc hidden</style>",
+			"<style></style\u00a0>nbsp-style hidden</style>",
+			"<iframe></iframe\u00a0>nbsp-iframe hidden</iframe>",
+			"<template></template\u00a0>nbsp-template hidden</template>",
+			'<div a=x="><style>">unquoted-eq hidden</style></div>',
+			'<div ="><style>">leading-eq hidden</style></div>',
+			'<style></style a=x="><style>">close-unquoted-eq hidden</style>',
+			"<template><svg><![CDATA[></template>]]>tmpl-svg-cdata hidden</svg></template>",
+			"<template><math><mi><![CDATA[></template>]]>tmpl-math-cdata hidden</mi></math></template>",
+			"<svg><p><style></svg>svg-breakout hidden</style>",
+			"<svg><desc><style></svg>svg-desc-style hidden</style></desc></svg>",
+			"<svg><foreignObject><div><![CDATA[></div></foreignObject></svg><style>]]></svg>svg-fo-html-cdata hidden</style>",
+			"<svg><desc><div></svg>desc-div-svg hidden</div></desc></svg>",
+			"<svg></p><style></svg>svg-end-p hidden</style>",
+			"<svg></br><style></svg>svg-end-br hidden</style>",
+			"<svg><desc></p><![CDATA[><style>]]></svg>desc-end-p hidden</style>",
+			"<svg><font color=x><style></svg>svg-font-color hidden</style>",
+			"<svg><mi><style></svg><script></style></svg>svg-mi hidden</script>",
+			"<svg><desc><math><annotation-xml><style></svg><script></style></svg>math-annot-plain hidden</script>",
+			'<template><math><annotation-xml encoding="text/html"><style></template>math-annot-html hidden</style></annotation-xml></math></template>',
+			"<template><math><mi><mglyph/><![CDATA[></template>]]>math-mglyph hidden</mi></math></template>",
+			"<svg><bloc\u212aquote>kelvin-breakout hidden</svg>",
+			"<title><!--</title><style>-->title-comment hidden</style>",
+			'<title><a b="</title><style>">title-attr hidden</style>',
+			"<xmp><!--</xmp><style>-->xmp-comment hidden</style>",
+		]) {
+			assert.equal(htmlToReadableText(cloaked), "", `expected empty readable text for: ${cloaked}`);
+		}
+		assert.equal(
+			htmlToReadableText("<textarea>a &lt; b <!--</textarea><style>-->textarea-comment hidden</style>"),
+			"a < b <!--",
+		);
 		const manyScripts = `${"<script>var a=1;</script>".repeat(500)}<p>keep</p>`;
 		assert.equal(htmlToReadableText(manyScripts), "keep");
 		assert.equal(htmlToReadableText(`<script>${"</script ".repeat(1_000)}`), "");
 		assert.equal(htmlToReadableText(`${" ".repeat(10_000)}x${" ".repeat(10_000)}\n`), "x");
+
+		// Linear-time guard against nested-open + unmatched-close stack DoS inside 512 KiB budget
+		const dosStart = performance.now();
+		assert.equal(
+			htmlToReadableText(`<template>${"<a>".repeat(80_000)}${"</b>".repeat(60_000)}</template>keep`),
+			"keep",
+		);
+		assert.equal(htmlToReadableText(`${"<svg>".repeat(50_000)}${"</x>".repeat(60_000)}`), "");
+		assert.ok(performance.now() - dosStart < 2_000, "deeply nested unmatched close tags must stay linear-time");
 	});
 
 	it("classifies blocked, dns_failed, and aborted target resolution separately and sends Accept-Encoding: gzip, deflate, br", async () => {
@@ -576,5 +642,69 @@ describe("web-fetch SSRF, HTML, encoding, and pinning", () => {
 		});
 		assert.equal(midAbortRes.isError, true);
 		assert.equal(midAbortRes.details?.error, "fetch_failed");
+	});
+
+	it("registers read-only open-world annotations, executes via tool wrapper, and renders call/result states safely", async () => {
+		const { hooks, webFetch } = setupWebFetch();
+		assert.deepEqual(hooks, []);
+		assert.deepEqual(webFetch.annotations, {
+			readOnlyHint: true,
+			destructiveHint: false,
+			idempotentHint: true,
+			openWorldHint: true,
+		});
+		assert.equal(
+			(await webFetch.execute("1", { url: "not-a-url" }, undefined, undefined, makeCtx("/tmp"))).isError,
+			true,
+		);
+
+		const firstCall = webFetch.renderCall!(undefined, THEME);
+		assert.match(firstCall.text, /\.\.\./);
+		const reusedCall = webFetch.renderCall!({ url: "https://example.com\x1b[31m/docs" }, THEME, {
+			keyHint: (_id, desc) => desc,
+			lastComponent: firstCall,
+		});
+		assert.equal(reusedCall, firstCall);
+		assert.match(reusedCall.text, /https:\/\/example\.com\/docs/);
+		assert.doesNotMatch(reusedCall.text, /\x1b/);
+
+		assert.match(
+			webFetch.renderResult!(
+				{ content: [{ type: "text", text: "" }], details: {} },
+				{ expanded: false, isPartial: true },
+				THEME,
+			).text,
+			/fetching\.\.\./,
+		);
+		assert.doesNotMatch(
+			webFetch.renderResult!(
+				{ content: [{ type: "text", text: "\x1b[31mhi\x1b[0m" }], details: { chars: 2 } },
+				{ expanded: true },
+				THEME,
+			).text,
+			/\x1b/,
+		);
+		const keyCtx = { keyHint: (_id: string, desc: string) => `alt+o ${desc}` };
+		const collapsedOk = webFetch.renderResult!(
+			{ content: [{ type: "text", text: "body" }], details: { chars: 4, truncated: true } },
+			{ expanded: false },
+			THEME,
+			keyCtx,
+		);
+		assert.match(collapsedOk.text, /4 chars \(truncated\) \(alt\+o to expand\)/);
+		const collapsedErr = webFetch.renderResult!(
+			{
+				content: [{ type: "text", text: "web_fetch failed: HTTP 404\x1b[31m\nsecond line" }],
+				details: { error: "http_error" },
+				isError: true,
+			},
+			{ expanded: false },
+			THEME,
+			keyCtx,
+		);
+		assert.match(collapsedErr.text, /fetch failed/);
+		assert.match(collapsedErr.text, /web_fetch failed: HTTP 404/);
+		assert.match(collapsedErr.text, /\(alt\+o to expand\)/);
+		assert.doesNotMatch(collapsedErr.text, /\x1b/);
 	});
 });

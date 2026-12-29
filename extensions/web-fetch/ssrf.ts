@@ -4,6 +4,7 @@
 
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { raceWithAbort } from "../../lib/shared.ts";
 
 const HEX_HEXTET_RE = /^[0-9a-f]{1,4}$/;
 
@@ -118,25 +119,6 @@ export interface ValidatedTarget {
 }
 
 export type TargetResolveErrorKind = "blocked" | "dns_failed" | "aborted";
-
-export function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-	if (!signal) return promise;
-	if (signal.aborted) return Promise.reject(new Error("aborted"));
-	return new Promise<T>((resolve, reject) => {
-		const onAbort = () => reject(new Error("aborted"));
-		signal.addEventListener("abort", onAbort, { once: true });
-		promise.then(
-			(val) => {
-				signal.removeEventListener("abort", onAbort);
-				resolve(val);
-			},
-			(err) => {
-				signal.removeEventListener("abort", onAbort);
-				reject(err);
-			},
-		);
-	});
-}
 
 export async function resolvePublicHttpsTarget(
 	url: URL,

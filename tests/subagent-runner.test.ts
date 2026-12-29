@@ -13,7 +13,6 @@ import {
 	MAX_STDERR_BYTES,
 	resolveParallelConcurrency,
 	resolveSubagentTimeoutMs,
-	truncateChainPrevious,
 	truncateModelOutput,
 	truncateParallelOutput,
 } from "../extensions/subagent/utils.ts";
@@ -234,10 +233,6 @@ describe("subagent runner and utils", () => {
 		const body = truncated.split("\n\n[Output truncated:")[0]!;
 		assert.ok(Buffer.byteLength(body, "utf8") <= 50 * 1024);
 		assert.equal(body.charCodeAt(body.length - 1) >= 0xd800 && body.charCodeAt(body.length - 1) <= 0xdbff, false);
-
-		const chainTrunc = truncateChainPrevious(emojiPayload);
-		assert.match(chainTrunc, /\[Previous step output truncated: \d+ bytes omitted\.\]/);
-		assert.doesNotMatch(chainTrunc, /tool details/);
 
 		const multiLineTrunc = truncateModelOutput("line\n".repeat(15_000));
 		assert.match(multiLineTrunc, /^line\n/);

@@ -7,10 +7,19 @@ import { THEME } from "./helpers.ts";
 describe("subagent rendering", () => {
 	it("renders streaming/incomplete calls and built-in/compact tool calls safely", () => {
 		const callText = renderSubagentCall(
-			{ chain: [{ agent: "research\x1b]8;;https://evil.test\x07click\x1b]8;;\x07" as any, task: 42 as any }] },
+			{
+				tasks: [
+					{ agent: "research\x1b]8;;https://evil.test\x07click\x1b]8;;\x07" as any, task: 42 as any },
+					{ agent: "worker", task: "a".repeat(50) },
+					{ agent: "research", task: "third" },
+					{ agent: "worker", task: "fourth" },
+				],
+			},
 			THEME,
 		);
+		assert.match(callText.text, /parallel \(4 tasks\)/);
 		assert.match(callText.text, /researchclick/);
+		assert.match(callText.text, /\.\.\. \+1 more/);
 		assert.doesNotMatch(callText.text, /\x1b/);
 		assert.equal(
 			formatToolCall("custom", undefined as any, (_c, t) => t),
@@ -127,24 +136,25 @@ describe("subagent rendering", () => {
 		assert.match((rendered as any).text, /\(ctrl\+o to expand\)/);
 	});
 
-	it("renders single, chain, and parallel collapsed/expanded views and marks all-failed parallel as ✗", () => {
+	it("renders single and parallel collapsed/expanded views and marks all-failed parallel as ✗", () => {
 		const failedWithPriorCall: SingleResult = {
-			...createResult("worker", "step", "failed", { step: 1 }),
+			...createResult("worker", "task", "failed"),
 			messages: [{ role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: "a.ts" } }] }],
 			stderr: "late crash stderr\nline two",
 		};
-		const chainFailedRendered = renderSubagentResult(
+		const parallelFailedRendered = renderSubagentResult(
 			{
 				content: [{ type: "text", text: "fail" }],
-				details: { mode: "chain", results: [failedWithPriorCall] },
+				details: { mode: "parallel", results: [failedWithPriorCall] },
 			},
 			false,
 			THEME,
 			{ keyHint: (_id, desc) => `alt+o ${desc}` },
 		);
-		assert.match((chainFailedRendered as any).text, /\(alt\+o to expand\)/);
-		assert.match((chainFailedRendered as any).text, /late crash stderr/);
-		assert.doesNotMatch((chainFailedRendered as any).text, /line two/);
+		assert.match((parallelFailedRendered as any).text, /^✗ parallel 0\/1 tasks/);
+		assert.match((parallelFailedRendered as any).text, /\(alt\+o to expand\)/);
+		assert.match((parallelFailedRendered as any).text, /late crash stderr/);
+		assert.doesNotMatch((parallelFailedRendered as any).text, /line two/);
 
 		const multilineSingle: SingleResult = {
 			...createResult("research", "inspect repo", "completed"),
@@ -222,46 +232,38 @@ describe("subagent rendering", () => {
 		assert.match(expandedTexts, /line 5/);
 		assert.match(expandedTexts, /gemini-4-argon/);
 
-		const runningChild = createResult("worker", "run", "running", { step: 2 });
+		const runningChild = createResult("worker", "run", "running");
 		const pendingChild = createResult("research", "wait", "pending");
 		const okChild: SingleResult = {
-			...createResult("research", "scan", "completed", { step: 1 }),
+			...createResult("research", "scan", "completed"),
 			messages: [{ role: "assistant", content: [{ type: "text", text: "done ok" }] }],
 		};
-		const runningExpandedChain = renderSubagentResult(
-			{ content: [{ type: "text", text: "ok" }], details: { mode: "chain", results: [okChild, runningChild] } },
-			true,
-			THEME,
-		);
-		assert.equal("children" in runningExpandedChain, false, "active chain stays collapsed Text to avoid thrash");
-		assert.match((runningExpandedChain as any).text, /Step 1: research/);
-		assert.match((runningExpandedChain as any).text, /\(running\.\.\.\)/);
-
-		const doneStep2: SingleResult = {
-			...createResult("worker", "build", "completed", { step: 2 }),
-			messages: [{ role: "assistant", content: [{ type: "text", text: "step 2 ok" }] }],
-		};
-		const expandedChain = renderSubagentResult(
-			{ content: [{ type: "text", text: "ok" }], details: { mode: "chain", results: [okChild, doneStep2] } },
-			true,
-			THEME,
-			{ keyHint: (_id, desc) => desc, durationMs: 2_100 },
-		);
-		const expandedChainText = (expandedChain as any).children.map((c: any) => c.text ?? "").join("\n");
-		assert.match(expandedChainText, /Step 1: research/);
-		assert.match(expandedChainText, /Total: 2\.1s/);
-
-		const runningParallel = renderSubagentResult(
+		const runningExpandedParallel = renderSubagentResult(
 			{
 				content: [{ type: "text", text: "run" }],
 				details: { mode: "parallel", results: [okChild, runningChild, pendingChild] },
 			},
-			false,
+			true,
 			THEME,
 		);
-		assert.match((runningParallel as any).text, /1\/3 done, 1 running, 1 pending/);
-		assert.match((runningParallel as any).text, /\(running\.\.\.\)/);
-		assert.match((runningParallel as any).text, /\(pending\.\.\.\)/);
+		assert.equal("children" in runningExpandedParallel, false, "active parallel stays collapsed Text to avoid thrash");
+		assert.match((runningExpandedParallel as any).text, /1\/3 done, 1 running, 1 pending/);
+		assert.match((runningExpandedParallel as any).text, /\(running\.\.\.\)/);
+		assert.match((runningExpandedParallel as any).text, /\(pending\.\.\.\)/);
+
+		const doneTask2: SingleResult = {
+			...createResult("worker", "build", "completed"),
+			messages: [{ role: "assistant", content: [{ type: "text", text: "task 2 ok" }] }],
+		};
+		const expandedParallel = renderSubagentResult(
+			{ content: [{ type: "text", text: "ok" }], details: { mode: "parallel", results: [okChild, doneTask2] } },
+			true,
+			THEME,
+			{ keyHint: (_id, desc) => desc, durationMs: 2_100 },
+		);
+		const expandedParallelText = (expandedParallel as any).children.map((c: any) => c.text ?? "").join("\n");
+		assert.match(expandedParallelText, /^✓ parallel 2\/2 tasks/);
+		assert.match(expandedParallelText, /Total: 2\.1s/);
 
 		const partialParallel = renderSubagentResult(
 			{
@@ -272,15 +274,5 @@ describe("subagent rendering", () => {
 			THEME,
 		);
 		assert.match((partialParallel as any).children.map((c: any) => c.text ?? "").join("\n"), /^◐ parallel 1\/2 tasks/);
-
-		const allFailedParallel = renderSubagentResult(
-			{
-				content: [{ type: "text", text: "fail" }],
-				details: { mode: "parallel", results: [failedWithPriorCall] },
-			},
-			false,
-			THEME,
-		);
-		assert.match((allFailedParallel as any).text, /^✗ parallel 0\/1 tasks/);
 	});
 });

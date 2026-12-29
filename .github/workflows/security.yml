@@ -14,6 +14,7 @@ concurrency:
   cancel-in-progress: true
 env:
   MISE_LOCKED: "1"
+  MISE_LOCKED_VERIFY_PROVENANCE: "1"
 jobs:
   scan:
     name: Full-history and online audit
@@ -37,9 +38,10 @@ jobs:
           install_args: --locked -- arbitre betterleaks lychee shellcheck
           cache: false
       - name: Scan complete Git history
-        run: betterleaks git --config .betterleaks.toml --redact=100 --no-banner
-      - name: Audit workflows and documentation links online
+        run: betterleaks git --config .betterleaks.toml --include=history,merges,commit-messages,tag-messages --redact=100 --no-banner
+      - name: Audit tools, workflows, and documentation links online
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: mise run secure

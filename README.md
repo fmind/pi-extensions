@@ -17,17 +17,20 @@ mindmap
     subagent
       Isolated workers
       Workspace confined
+    web-fetch
+      SSRF-pinned HTTPS
+      HTML readability
     web-search
       Vertex AI ADC
       Gemini API
-      SSRF-pinned fetch
 ```
 
 ## Features
 
 - **`extensions/notify.ts`**: Emits sanitized, session-labeled OSC 777/99 terminal alerts in TUI mode outside Zellij.
-- **`extensions/subagent/`**: Spawns isolated `pi --mode json -p --no-session --no-approve --exclude-tools subagent` workers confined to the current workspace, injects user agents lazily via `before_agent_start`, and exposes `/agents` to inspect resolved agents.
-- **`extensions/web-search/`**: Vertex AI ADC (or Gemini API / Pi `modelRegistry`) `web_search` with catalog cost tracking and SSRF-pinned `web_fetch` (bounded `gzip`/`deflate`/`br` decompression and Pi `outputSchema`/`structuredContent` for `codemode`).
+- **`extensions/subagent/`**: Spawns isolated `pi --mode json -p --no-session --no-approve --exclude-tools subagent` workers in single or parallel mode confined to the current workspace, injects user agents lazily via `before_agent_start`, and exposes `/agents` to inspect resolved agents.
+- **`extensions/web-fetch/`**: SSRF-pinned HTTPS `web_fetch` with bounded `gzip`/`deflate`/`br` decompression, HTML5 readability extraction, and Pi `outputSchema`/`structuredContent` for `codemode`.
+- **`extensions/web-search/`**: Vertex AI ADC (or Gemini API / Pi `modelRegistry`) `web_search` with catalog cost tracking and Pi `outputSchema`/`structuredContent` for `codemode`.
 
 ## Install
 
@@ -43,7 +46,7 @@ Pin a full commit SHA in `~/.pi/agent/settings.json`:
 
 ## Usage
 
-After adding the pinned entry to `~/.pi/agent/settings.json`, restart `pi` to load the three extensions automatically.
+After adding the pinned entry to `~/.pi/agent/settings.json`, restart `pi` to load the four extensions automatically.
 
 | Environment variable         | Default            | Purpose                                                                                                   |
 | :--------------------------- | :----------------- | :-------------------------------------------------------------------------------------------------------- |

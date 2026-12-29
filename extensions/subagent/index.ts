@@ -2,14 +2,14 @@
  * Subagent Tool - Delegate tasks to specialized agents
  *
  * Spawns a separate `pi` process for each subagent invocation, giving it an isolated
- * context window. Supports single, parallel, and chain modes over JSON mode output.
+ * context window. Supports single and parallel modes over JSON mode output.
  */
 
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { sanitizeTerminalText, toolError } from "../shared.ts";
+import { sanitizeTerminalText, toolError } from "../../lib/shared.ts";
 import {
 	type AgentConfig,
 	type AgentDiscoveryResult,
@@ -26,14 +26,11 @@ import {
 	getFinalOutput,
 	getResultOutput,
 	isFailedResult,
-	MAX_CHAIN_STEPS,
-	MAX_CHAIN_TASK_BYTES,
 	MAX_PARALLEL_TASKS,
 	mapWithConcurrencyLimit,
 	resolveParallelConcurrency,
 	type SingleResult,
 	type SubagentDetails,
-	truncateChainPrevious,
 	truncateModelOutput,
 	truncateParallelOutput,
 } from "./utils.ts";
@@ -41,7 +38,6 @@ import {
 const PARALLEL_TOTAL_BUDGET_BYTES = 48 * 1024;
 const DEFAULT_SHUTDOWN_GRACE_MS = 1_500;
 const MAX_PROMPT_USER_AGENTS = 24;
-const PREVIOUS_PLACEHOLDER = "{previous}";
 
 type TaskInput = { agent: string; task: string; cwd?: string };
 type SubagentUpdateFn = ((partial: AgentToolResult<SubagentDetails>) => void) | undefined;
@@ -59,12 +55,6 @@ const TaskItem = Type.Object({
 	cwd: Type.Optional(Type.String({ description: "Working directory inside the workspace for the agent process" })),
 });
 
-const ChainItem = Type.Object({
-	agent: Type.String({ description: "Name of the agent to invoke" }),
-	task: Type.String({ description: "Task with optional {previous} placeholder for prior output" }),
-	cwd: Type.Optional(Type.String({ description: "Working directory inside the workspace for the agent process" })),
-});
-
 const AgentScopeSchema = StringEnum(["user", "project", "both"] as const, {
 	description: 'Which agent directories to use. Default: "user". Use "both" to include project-local agents.',
 	default: "user",
@@ -74,7 +64,6 @@ const SubagentParams = Type.Object({
 	agent: Type.Optional(Type.String({ description: "Name of the agent to invoke (for single mode)" })),
 	task: Type.Optional(Type.String({ description: "Task to delegate (for single mode)" })),
 	tasks: Type.Optional(Type.Array(TaskItem, { description: "Array of {agent, task} for parallel execution" })),
-	chain: Type.Optional(Type.Array(ChainItem, { description: "Array of {agent, task} for sequential execution" })),
 	agentScope: Type.Optional(AgentScopeSchema),
 	cwd: Type.Optional(Type.String({ description: "Working directory inside the workspace (single mode)" })),
 });
@@ -190,67 +179,6 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 		if (!approved || signal?.aborted) return false;
 		for (const entry of pending) approvedProjectAgents.set(entry.realPath, entry.digest);
 		return true;
-	}
-
-	async function executeChain(
-		state: SessionState,
-		chainSteps: TaskInput[],
-		resolvedChain: ResolvedAgent[],
-		dispatchDefaults: DispatchDefaults,
-		runSignal: AbortSignal,
-		onUpdate: SubagentUpdateFn,
-	): Promise<AgentToolResult<SubagentDetails>> {
-		const results: SingleResult[] = [];
-		let previousOutput = "";
-		for (let i = 0; i < chainSteps.length; i++) {
-			const step = chainSteps[i]!;
-			const safePrevious = truncateChainPrevious(previousOutput);
-			const placeholderCount = step.task.match(/\{previous\}/g)?.length ?? 0;
-			const expandedBytes =
-				Buffer.byteLength(step.task, "utf8") +
-				placeholderCount * (Buffer.byteLength(safePrevious, "utf8") - PREVIOUS_PLACEHOLDER.length);
-			if (expandedBytes > MAX_CHAIN_TASK_BYTES) {
-				const failed = createResult(step.agent, step.task, "failed", {
-					step: i + 1,
-					errorMessage: `Chain step ${i + 1} expanded task exceeds ${MAX_CHAIN_TASK_BYTES} bytes.`,
-				});
-				results.push(failed);
-				return toolError(
-					`Chain stopped at step ${i + 1} (${step.agent}): ${failed.errorMessage}`,
-					makeDetails("chain", results),
-				);
-			}
-			const expandedTask = placeholderCount > 0 ? step.task.replace(/\{previous\}/g, () => safePrevious) : step.task;
-			const onProgress = onUpdate
-				? (current: SingleResult) => {
-						onUpdate({
-							content: [{ type: "text", text: getFinalOutput(current.messages) || "(running...)" }],
-							details: makeDetails("chain", [...results, current]),
-						});
-					}
-				: undefined;
-			const result = await trackRun(state, {
-				pi,
-				dispatchDefaults,
-				resolvedAgent: resolvedChain[i]!,
-				agentName: step.agent,
-				task: expandedTask,
-				step: i + 1,
-				signal: runSignal,
-				onProgress,
-			});
-			results.push(result);
-			if (isFailedResult(result)) {
-				const msg = `Chain stopped at step ${i + 1} (${step.agent}): ${getResultOutput(result)}`;
-				return toolError(truncateModelOutput(msg), makeDetails("chain", results));
-			}
-			previousOutput = getFinalOutput(result.messages);
-		}
-		const lastOut = getFinalOutput(results[results.length - 1]!.messages) || "(no output)";
-		return {
-			content: [{ type: "text", text: truncateModelOutput(lastOut) }],
-			details: makeDetails("chain", results),
-		};
 	}
 
 	async function executeParallel(
@@ -438,11 +366,11 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 		description: [
 			"Delegate tasks to specialized subagents with isolated context.",
 			`Built-in agents: research (read-only codebase) and worker (scoped edits/tests), plus any user agents in ${CONFIG_DIR_NAME}/agents.`,
-			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
+			"Modes: single (agent + task) or parallel (tasks array).",
 			`Default agent scope is "user". To include project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
 		].join(" "),
 		promptSnippet:
-			"Delegate isolated tasks to subagents (built-in research/worker or user agents) in single, parallel, or chain mode",
+			"Delegate isolated tasks to subagents (built-in research/worker or user agents) in single or parallel mode",
 		promptGuidelines: [
 			"Use subagent to isolate codebase research, scoped edits, or fresh-context reviews without crowding the main conversation.",
 			`Keep agentScope at "user" unless project-local agents in ${CONFIG_DIR_NAME}/agents are explicitly needed.`,
@@ -466,27 +394,19 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 				thinkingLevel: ctx.thinkingLevel,
 				contextTrusted: ctx.isProjectTrusted(),
 			};
-			const hasChain = (params.chain?.length ?? 0) > 0;
 			const hasTasks = (params.tasks?.length ?? 0) > 0;
 			const hasSingle = Boolean(params.agent && params.task);
 
-			if (Number(hasChain) + Number(hasTasks) + Number(hasSingle) !== 1) {
+			if (Number(hasTasks) + Number(hasSingle) !== 1) {
 				const discovery = discoverAgents(ctx.cwd, agentScope);
 				const available = discovery.agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
 				return toolError(
-					`Invalid parameters. Provide exactly one mode.\nAvailable agents: ${available}`,
+					`Invalid parameters. Provide either {agent, task} or {tasks}.\nAvailable agents: ${available}`,
 					makeDetails("single", []),
 				);
 			}
 
-			const chainSteps: TaskInput[] = params.chain ?? [];
 			const parallelTasks: TaskInput[] = params.tasks ?? [];
-			if (chainSteps.length > MAX_CHAIN_STEPS) {
-				return toolError(
-					`Too many chain steps (${chainSteps.length}). Max is ${MAX_CHAIN_STEPS}.`,
-					makeDetails("chain", []),
-				);
-			}
 			if (parallelTasks.length > MAX_PARALLEL_TASKS) {
 				return toolError(
 					`Too many parallel tasks (${parallelTasks.length}). Max is ${MAX_PARALLEL_TASKS}.`,
@@ -495,9 +415,6 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 			}
 
 			const discoveryCache = new Map<string, AgentDiscoveryResult>();
-			const resolvedChain = hasChain
-				? chainSteps.map((step) => resolveAgent(ctx.cwd, agentScope, step.agent, step.cwd, discoveryCache))
-				: [];
 			const resolvedTasks = hasTasks
 				? parallelTasks.map((t) => resolveAgent(ctx.cwd, agentScope, t.agent, t.cwd, discoveryCache))
 				: [];
@@ -505,20 +422,17 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 				? resolveAgent(ctx.cwd, agentScope, params.agent!, params.cwd, discoveryCache)
 				: undefined;
 
-			const selected = hasChain ? resolvedChain : hasTasks ? resolvedTasks : resolvedSingle ? [resolvedSingle] : [];
+			const selected = hasTasks ? resolvedTasks : resolvedSingle ? [resolvedSingle] : [];
 			if (selected.some((r) => r.agent?.source === "project")) {
 				const userAgentNames = new Set(discoverAgents(ctx.cwd, "user").agents.map((a) => a.name));
 				if (!(await confirmProjectScopedAgents(ctx, selected, userAgentNames, runSignal))) {
 					return toolError(
 						"Canceled: project-local agents not approved.",
-						makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single", []),
+						makeDetails(hasTasks ? "parallel" : "single", []),
 					);
 				}
 			}
 
-			if (hasChain) {
-				return executeChain(currentState, chainSteps, resolvedChain, dispatchDefaults, runSignal, onUpdate);
-			}
 			if (hasTasks) {
 				return executeParallel(currentState, parallelTasks, resolvedTasks, dispatchDefaults, ctx, runSignal, onUpdate);
 			}

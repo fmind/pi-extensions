@@ -7,8 +7,8 @@ import * as https from "node:https";
 import { isIP } from "node:net";
 import * as zlib from "node:zlib";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import { sanitizeTerminalText, sliceSafe, toolError } from "../shared.ts";
-import { htmlToReadableText, trimIncompleteUtf8Tail } from "./html.ts";
+import { sanitizeTerminalText, sliceSafe, toolError } from "../../lib/shared.ts";
+import { htmlToReadableText } from "./html.ts";
 import { resolvePublicHttpsTarget, type ValidatedTarget } from "./ssrf.ts";
 
 export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
@@ -41,6 +41,24 @@ function createDecompressor(contentEncoding: string): zlib.ZlibTransform | undef
 	if (contentEncoding === "deflate") return zlib.createInflate();
 	if (contentEncoding === "br") return zlib.createBrotliDecompress();
 	return undefined;
+}
+
+function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+	if (buf.byteLength === 0) return buf;
+	let i = buf.byteLength - 1;
+	let cont = 0;
+	while (i >= 0 && cont < 3 && (buf[i]! & 0xc0) === 0x80) {
+		i--;
+		cont++;
+	}
+	if (i < 0) return buf.subarray(0, buf.byteLength - cont);
+	const lead = buf[i]!;
+	let expected = 1;
+	if ((lead & 0xe0) === 0xc0) expected = 2;
+	else if ((lead & 0xf0) === 0xe0) expected = 3;
+	else if ((lead & 0xf8) === 0xf0) expected = 4;
+	else if ((lead & 0x80) !== 0) return buf;
+	return buf.byteLength - i < expected ? buf.subarray(0, i) : buf;
 }
 
 export interface PinnedResponse {
@@ -124,21 +142,6 @@ export function fetchPinnedHttps(
 				)
 					.trim()
 					.toLowerCase();
-				if (status >= 300 && status < 400 && location) {
-					if (!settled) {
-						settled = true;
-						resolve({
-							status,
-							location,
-							contentType,
-							contentEncoding: contentEncoding || undefined,
-							body: "",
-							truncated: false,
-						});
-					}
-					res.destroy();
-					return;
-				}
 				if (status < 200 || status >= 300) {
 					if (!settled) {
 						settled = true;

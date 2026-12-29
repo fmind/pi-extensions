@@ -8,7 +8,7 @@
 
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { sanitizeTerminalText, sliceSafe } from "./shared.ts";
+import { sanitizeTerminalText, sliceSafe } from "../lib/shared.ts";
 
 const MAX_NOTIFY_LEN = 120;
 

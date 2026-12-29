@@ -4,12 +4,10 @@
 
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-works/pi-coding-agent";
-import { sliceSafe } from "../shared.ts";
+import { sliceSafe, truncateUtf8Bytes } from "../../lib/shared.ts";
 
 export const MAX_PARALLEL_TASKS = 8;
-export const MAX_CHAIN_STEPS = 8;
 export const MAX_STDERR_BYTES = 16 * 1024;
-export const MAX_CHAIN_TASK_BYTES = 64 * 1024;
 export const MAX_STORED_MESSAGES = 200;
 
 const DEFAULT_SUBAGENT_TIMEOUT_MS = 10 * 60 * 1000;
@@ -54,11 +52,10 @@ export interface SingleResult {
 	errorMessage?: string;
 	terminationSignal?: NodeJS.Signals;
 	timedOut?: boolean;
-	step?: number;
 }
 
 export interface SubagentDetails {
-	mode: "single" | "parallel" | "chain";
+	mode: "single" | "parallel";
 	results: SingleResult[];
 }
 
@@ -66,7 +63,7 @@ export function createResult(
 	agent: string,
 	task: string,
 	status: ChildStatus,
-	options: { agentSource?: "user" | "project" | "unknown"; model?: string; step?: number; errorMessage?: string } = {},
+	options: { agentSource?: "user" | "project" | "unknown"; model?: string; errorMessage?: string } = {},
 ): SingleResult {
 	return {
 		agent,
@@ -79,7 +76,6 @@ export function createResult(
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
 		model: options.model,
 		errorMessage: options.errorMessage,
-		step: options.step,
 	};
 }
 
@@ -296,39 +292,10 @@ export function resolveSubagentTimeoutMs(envValue = process.env.PI_SUBAGENT_TIME
 	return DEFAULT_SUBAGENT_TIMEOUT_MS;
 }
 
-export function truncateUtf8Bytes(output: string, maxBytes: number): { text: string; omitted: number } {
-	const byteLength = Buffer.byteLength(output, "utf8");
-	if (byteLength <= maxBytes) return { text: output, omitted: 0 };
-	let lo = 0;
-	let hi = Math.min(output.length, maxBytes);
-	while (lo < hi) {
-		const mid = (lo + hi + 1) >> 1;
-		if (Buffer.byteLength(output.slice(0, mid), "utf8") <= maxBytes) {
-			lo = mid;
-		} else {
-			hi = mid - 1;
-		}
-	}
-	if (lo > 0) {
-		const lastCode = output.charCodeAt(lo - 1);
-		if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-			lo -= 1;
-		}
-	}
-	const text = output.slice(0, lo);
-	return { text, omitted: byteLength - Buffer.byteLength(text, "utf8") };
-}
-
 export function truncateParallelOutput(output: string, maxBytes = PER_TASK_OUTPUT_CAP): string {
 	const { text, omitted } = truncateUtf8Bytes(output, maxBytes);
 	if (omitted === 0) return text;
 	return `${text}\n\n[Output truncated: ${omitted} bytes omitted. Stored details retain up to 64 KiB per text block.]`;
-}
-
-export function truncateChainPrevious(output: string, maxBytes = PER_TASK_OUTPUT_CAP): string {
-	const { text, omitted } = truncateUtf8Bytes(output, maxBytes);
-	if (omitted === 0) return text;
-	return `${text}\n\n[Previous step output truncated: ${omitted} bytes omitted.]`;
 }
 
 export function truncateModelOutput(output: string): string {

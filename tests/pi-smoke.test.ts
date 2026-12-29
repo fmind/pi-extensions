@@ -76,6 +76,7 @@ describe("real Pi CLI smoke test", () => {
 			const agentDir = path.join(tmp, "agent");
 			fs.mkdirSync(agentDir, { recursive: true });
 			const subagentUrl = pathToFileURL(path.join(ROOT, "extensions/subagent/index.ts")).href;
+			const webFetchUrl = pathToFileURL(path.join(ROOT, "extensions/web-fetch/index.ts")).href;
 			const webSearchUrl = pathToFileURL(path.join(ROOT, "extensions/web-search/index.ts")).href;
 			const { code, stdout, stderr, outJson } = await runPiRpcProbe(
 				agentDir,
@@ -83,11 +84,13 @@ describe("real Pi CLI smoke test", () => {
 					'import * as fs from "node:fs";',
 					'import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";',
 					`import subagentExt from ${JSON.stringify(subagentUrl)};`,
+					`import webFetchExt from ${JSON.stringify(webFetchUrl)};`,
 					`import webSearchExt from ${JSON.stringify(webSearchUrl)};`,
 					"export default function (pi: ExtensionAPI) {",
 					"	const captured = new Map<string, ToolDefinition>();",
 					"	const fakePi = { ...pi, on() {}, registerCommand() {}, registerTool(t: ToolDefinition) { captured.set(t.name, t); } } as ExtensionAPI;",
 					"	subagentExt(fakePi);",
+					"	webFetchExt(fakePi);",
 					"	webSearchExt(fakePi);",
 					'	pi.on("session_start", (_e, ctx) => {',
 					'		const keyCtx = { keyHint: (_id: string, d: string) => "ctrl+o " + d };',
@@ -113,7 +116,11 @@ describe("real Pi CLI smoke test", () => {
 					"			appendOk = true;",
 					"		} catch (e) { appendErr = String(e); }",
 					'		const hasAgentsCmd = pi.getCommands().some((c) => c.name === "agents");',
-					"		fs.writeFileSync(process.env.PI_SMOKE_OUT!, JSON.stringify({ all, hasAgentsCmd, callOk, subResOk, resOk, fetchResOk, appendOk, appendErr }));",
+					'		const vertex38 = ctx.modelRegistry?.find?.("google-vertex", "gemini-3.8-flash");',
+					'		const google38 = ctx.modelRegistry?.find?.("google", "gemini-3.8-flash");',
+					'		const hasProviderAuth = typeof ctx.modelRegistry?.getProviderAuth === "function";',
+					'		const hasSessionName = typeof pi.getSessionName === "function";',
+					"		fs.writeFileSync(process.env.PI_SMOKE_OUT!, JSON.stringify({ all, hasAgentsCmd, callOk, subResOk, resOk, fetchResOk, appendOk, appendErr, vertex38Cost: vertex38?.cost ?? null, google38Cost: google38?.cost ?? null, hasProviderAuth, hasSessionName }));",
 					"	});",
 					"}",
 					"",
@@ -141,10 +148,12 @@ describe("real Pi CLI smoke test", () => {
 			assert.ok(byName.get("subagent").promptGuidelines.length > 0);
 			assert.equal(byName.get("web_search").annotations?.readOnlyHint, true);
 			assert.equal(byName.get("web_search").annotations?.openWorldHint, true);
+			assert.equal(byName.get("web_search").exposure, "direct");
 			assert.equal(byName.get("web_search").hasOutputSchema, true);
 			assert.ok(byName.get("web_search").promptGuidelines.length > 0);
 			assert.equal(byName.get("web_fetch").annotations?.readOnlyHint, true);
 			assert.equal(byName.get("web_fetch").annotations?.openWorldHint, true);
+			assert.equal(byName.get("web_fetch").exposure, "direct");
 			assert.equal(byName.get("web_fetch").hasOutputSchema, true);
 			assert.ok(byName.get("web_fetch").promptGuidelines.length > 0);
 			assert.equal(outJson.hasAgentsCmd, true);
@@ -153,6 +162,10 @@ describe("real Pi CLI smoke test", () => {
 			assert.equal(outJson.resOk, true);
 			assert.equal(outJson.fetchResOk, true);
 			assert.equal(outJson.appendOk, true, outJson.appendErr);
+			assert.ok(outJson.vertex38Cost?.input > 0 && outJson.vertex38Cost?.output > 0);
+			assert.ok(outJson.google38Cost?.input > 0 && outJson.google38Cost?.output > 0);
+			assert.equal(outJson.hasProviderAuth, true);
+			assert.equal(outJson.hasSessionName, true);
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}

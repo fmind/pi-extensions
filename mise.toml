@@ -4,6 +4,7 @@
 min_version = "2026.12.12"
 
 [settings]
+disable_backends = ["asdf"]
 lockfile = true
 lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 locked_require_checksum = true
@@ -18,14 +19,14 @@ locked = true
 dir = "{{config_root}}"
 
 [tools]
-arbitre = "3.1.0"
+arbitre = "3.2.0"
 betterleaks = "2.0.3"
 biome = "2.6.12"
 dprint = "0.67.2"
 lefthook = "2.3.3"
 lychee = "0.24.2"
 node = "26.15.1"
-pi = "1.11.0"
+pi = "1.12.0"
 # Used implicitly by arbitre (check:actions) to lint workflow run: scripts.
 shellcheck = "0.12.0"
 
@@ -39,8 +40,8 @@ linux-x64 = { asset_pattern = "typescript-linux-x64.tgz" }
 macos-arm64 = { asset_pattern = "typescript-darwin-arm64.tgz" }
 
 [tasks.all]
-description = "Run all static checks and tests sequentially"
-run = [{ task = "check" }, { task = "test" }]
+description = "Run all static checks and tests in parallel"
+depends = ["check", "test"]
 
 [tasks.check]
 description = "Run all offline static checks in parallel"
@@ -48,10 +49,12 @@ depends = ["check:actions", "check:format", "check:leaks", "check:links", "check
 
 [tasks."check:actions"]
 description = "Lint GitHub Actions workflows and Dependabot config offline (arbitre + shellcheck)"
-run = "arbitre --strict-exit"
+output = "summary"
+run = "arbitre"
 
 [tasks."check:format"]
 description = "Check config and Markdown formatting (dprint)"
+output = "summary"
 run = "dprint check"
 
 [tasks."check:leaks"]
@@ -64,10 +67,12 @@ run = [
 
 [tasks."check:links"]
 description = "Verify local Markdown links and fragments offline (lychee)"
+output = "summary"
 run = "lychee --offline --include-fragments --no-progress --extensions md ."
 
 [tasks."check:pi"]
 description = "Verify Pi loads the package extensions offline with zero stderr errors"
+output = "summary"
 env = { PI_SKIP_VERSION_CHECK = "1" }
 run = 'err="$(pi --offline --no-extensions --no-skills --no-prompt-templates --no-themes --no-session --no-mcp --no-approve -e . --help 2>&1 >/dev/null)" && [ -z "$err" ] || { printf "%s\n" "$err" >&2; exit 1; }'
 
@@ -78,8 +83,9 @@ run = ["mise tasks validate", "mise lock --check", "lefthook validate"]
 
 [tasks."check:ts"]
 description = "Lint, format-check, and type-check TypeScript extensions and tests (biome + tsc)"
+output = "summary"
 run = [
-  "biome check --error-on-warnings extensions tests",
+  "biome check --error-on-warnings extensions lib tests",
   "tsc --noEmit",
 ]
 
@@ -93,16 +99,17 @@ run = "dprint fmt --allow-no-files"
 
 [tasks."format:ts"]
 description = "Format and apply safe lint fixes to TypeScript sources (biome)"
-run = "biome check --write extensions tests"
+run = "biome check --write extensions lib tests"
 
 [tasks.install]
 description = "Install repository Git hooks"
 run = "lefthook install"
 
 [tasks.secure]
-description = "Audit workflows and documentation links online (weekly in security.yml)"
+description = "Audit tools, workflows, and documentation links online (weekly in security.yml)"
 output = "summary"
 run = [
+  "mise audit --no-global",
   "arbitre --online=strict --strict-exit",
   "lychee --include-fragments --no-progress --max-concurrency 4 --retry-wait-time 5 --timeout 20 --max-retries 5 --extensions md .",
 ]
