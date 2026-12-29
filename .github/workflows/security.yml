@@ -1,9 +1,9 @@
-# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+# yaml-language-server: $schema=https://www.schemastore.org/github-workflow.json
 # Docs: https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
 name: Security
 on:
   schedule:
-    - cron: "17 3 * * 1"
+    - cron: "38 3 * * 1"
   workflow_dispatch:
 permissions: {}
 defaults:

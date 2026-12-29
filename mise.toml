@@ -29,6 +29,8 @@ node = "26.15.1"
 pi = "1.12.0"
 # Used implicitly by arbitre (check:actions) to lint workflow run: scripts.
 shellcheck = "0.12.0"
+typos = "1.53.0"
+vale = "3.33.1"
 
 [tools."github:microsoft/typescript-go"]
 bin_path = "package/lib"
@@ -66,9 +68,13 @@ run = [
 ]
 
 [tasks."check:links"]
-description = "Verify local Markdown links and fragments offline (lychee)"
+description = "Verify local Markdown links, spelling, and Vale prose rules offline"
 output = "summary"
-run = "lychee --offline --include-fragments --no-progress --extensions md ."
+run = [
+  "lychee --offline --include-fragments --no-progress --extensions md .",
+  "typos",
+  "vale --no-global --config .vale.ini --output=line README.md AGENTS.md docs",
+]
 
 [tasks."check:pi"]
 description = "Verify Pi loads the package extensions offline with zero stderr errors"
@@ -119,9 +125,8 @@ description = "Run the native Node TypeScript test suite with coverage floors"
 run = "node --test --experimental-test-coverage --test-coverage-exclude='tests/**' --test-coverage-lines=80 --test-coverage-branches=70 --import ./tests/pi-mocks.ts tests/*.test.ts"
 
 [tasks.upgrade]
-description = "Upgrade pinned mise tools, GitHub Actions SHAs, and dprint plugins"
+description = "Upgrade GitHub Actions SHAs and dprint plugins"
 run = [
-  "dot tool mise upgrade",
   "arbitre update --apply",
   "dprint config update --minimum-dependency-age P2D --yes",
 ]
