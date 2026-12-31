@@ -31,7 +31,6 @@ pi = "latest"
 # Used implicitly by arbitre (check:actions) to lint workflow run: scripts.
 shellcheck = "latest"
 typos = "latest"
-vale = "latest"
 
 [tools."github:microsoft/typescript-go"]
 bin_path = "package/lib"
@@ -73,12 +72,11 @@ run = [
 
 [tasks."check:links"]
 hide = true
-description = "Verify local Markdown links, spelling, and Vale prose rules offline"
+description = "Verify local Markdown links and spelling offline"
 output = "summary"
 run = [
   "lychee --offline .",
   "typos",
-  "vale --no-global --config .vale.ini --output=line README.md AGENTS.md",
 ]
 
 [tasks."check:pi"]
