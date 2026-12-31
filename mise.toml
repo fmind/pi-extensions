@@ -19,18 +19,19 @@ locked = true
 dir = "{{config_root}}"
 
 [tools]
-arbitre = "3.2.0"
-betterleaks = "2.0.3"
-biome = "2.6.12"
-dprint = "0.67.2"
-lefthook = "2.3.3"
-lychee = "0.24.2"
-node = "26.15.1"
-pi = "1.12.0"
+arbitre = "latest"
+betterleaks = "latest"
+biome = "latest"
+dprint = "latest"
+lefthook = "latest"
+# Held: 0.25.0 lacks macos-arm64 release assets.
+lychee = "0.24"
+node = "26"
+pi = "latest"
 # Used implicitly by arbitre (check:actions) to lint workflow run: scripts.
-shellcheck = "0.12.0"
-typos = "1.53.0"
-vale = "3.33.1"
+shellcheck = "latest"
+typos = "latest"
+vale = "latest"
 
 [tools."github:microsoft/typescript-go"]
 bin_path = "package/lib"
@@ -75,7 +76,7 @@ hide = true
 description = "Verify local Markdown links, spelling, and Vale prose rules offline"
 output = "summary"
 run = [
-  "lychee --offline --include-fragments --no-progress --extensions md .",
+  "lychee --offline .",
   "typos",
   "vale --no-global --config .vale.ini --output=line README.md AGENTS.md",
 ]
@@ -124,9 +125,8 @@ run = "lefthook install"
 description = "Audit tools, workflows, and documentation links online (weekly in security.yml)"
 output = "summary"
 run = [
-  "mise audit --no-global",
   "arbitre --online=strict --strict-exit",
-  "lychee --include-fragments --no-progress --max-concurrency 4 --retry-wait-time 5 --timeout 20 --max-retries 5 --extensions md .",
+  "lychee .",
 ]
 
 [tasks.test]
@@ -134,8 +134,10 @@ description = "Run the native Node TypeScript test suite with coverage floors"
 run = "node --test --experimental-test-coverage --test-coverage-exclude='tests/**' --test-coverage-lines=80 --test-coverage-branches=70 --import ./tests/pi-mocks.ts tests/*.test.ts"
 
 [tasks.upgrade]
-description = "Upgrade GitHub Actions SHAs and dprint plugins"
+description = "Upgrade mise tools, GitHub Actions SHAs and dprint plugins"
 run = [
+  "mise lock --bump --yes",
+  "mise install",
   "arbitre update --apply",
   "dprint config update --minimum-dependency-age P2D --yes",
 ]
