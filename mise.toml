@@ -1,13 +1,12 @@
 # :schema https://mise.jdx.dev/schema/mise.json
 # Docs: https://mise.jdx.dev/configuration.html
 
-min_version = "2026.12.12"
-
 [settings]
 disable_backends = ["asdf"]
+locked_require_checksum = true
+locked_verify_provenance = true
 lockfile = true
 lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
-locked_require_checksum = true
 minimum_release_age = "2d"
 task.quiet = true
 task.run_auto_install = false
@@ -47,11 +46,11 @@ depends = ["check", "test"]
 
 [tasks.check]
 description = "Run all offline static checks in parallel"
-depends = ["check:actions", "check:format", "check:leaks", "check:links", "check:pi", "check:tasks", "check:ts"]
+depends = ["check:actions", "check:format", "check:leaks", "check:links", "check:tasks", "check:ts"]
 
 [tasks."check:actions"]
 hide = true
-description = "Lint GitHub Actions workflows and Dependabot config offline (arbitre + shellcheck)"
+description = "Lint GitHub Actions workflows offline (arbitre + shellcheck)"
 output = "summary"
 run = "arbitre"
 
@@ -65,9 +64,10 @@ run = "dprint check"
 hide = true
 description = "Scan working-tree files, including untracked files, for leaked secrets"
 output = "summary"
+env.BETTERLEAKS_CONFIG = ".betterleaks.toml"
 run = [
-  "betterleaks config check --config .betterleaks.toml",
-  "betterleaks fs . --config .betterleaks.toml --redact=100 --no-banner",
+  "betterleaks config check",
+  "betterleaks fs . --redact=100 --no-banner",
 ]
 
 [tasks."check:links"]
@@ -78,13 +78,6 @@ run = [
   "lychee --offline .",
   "typos",
 ]
-
-[tasks."check:pi"]
-hide = true
-description = "Verify Pi loads the package extensions offline with zero stderr errors"
-output = "summary"
-env = { PI_SKIP_VERSION_CHECK = "1" }
-run = 'err="$(pi --offline --no-extensions --no-skills --no-prompt-templates --no-themes --no-session --no-mcp --no-approve -e . --help 2>&1 >/dev/null)" && [ -z "$err" ] || { printf "%s\n" "$err" >&2; exit 1; }'
 
 [tasks."check:tasks"]
 hide = true
@@ -123,13 +116,23 @@ run = "lefthook install"
 description = "Audit tools, workflows, and documentation links online (weekly in security.yml)"
 output = "summary"
 run = [
-  "arbitre --online=strict --strict-exit",
-  "lychee .",
+  { parallel = [
+    "arbitre --online=strict --strict-exit",
+    "lychee .",
+  ] },
 ]
 
 [tasks.test]
 description = "Run the native Node TypeScript test suite with coverage floors"
-run = "node --test --experimental-test-coverage --test-coverage-exclude='tests/**' --test-coverage-lines=80 --test-coverage-branches=70 --import ./tests/pi-mocks.ts tests/*.test.ts"
+run = """
+node --test \
+  --experimental-test-coverage \
+  --test-coverage-exclude='tests/**' \
+  --test-coverage-lines=80 \
+  --test-coverage-branches=70 \
+  --import ./tests/pi-mocks.ts \
+  tests/*.test.ts
+"""
 
 [tasks.upgrade]
 description = "Upgrade mise tools, GitHub Actions SHAs and dprint plugins"

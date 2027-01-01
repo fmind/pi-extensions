@@ -1,9 +1,7 @@
 # yaml-language-server: $schema=https://www.schemastore.org/lefthook.json
 # Docs: https://lefthook.dev/configuration/
-
 glob_matcher: doublestar
 output: [summary, failure, execution_out]
-
 pre-commit:
   jobs:
     - name: format
@@ -24,7 +22,6 @@ pre-commit:
         jobs:
           - name: leaks
             run: betterleaks fs --config .betterleaks.toml -l warn --redact=100 --no-banner -- {staged_files}
-
 pre-push:
   piped: true
   jobs:
