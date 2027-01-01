@@ -14,4 +14,3 @@ extend-ignore-re = [
 
 [default.extend-words]
 arbitre = "arbitre" # GitHub Actions linter (jdx/arbitre)
-fo = "fo" # Short test token in tests/web-fetch.test.ts

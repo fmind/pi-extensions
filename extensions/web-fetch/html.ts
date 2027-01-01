@@ -1,5 +1,5 @@
 /**
- * HTML5-aware readability extraction for Pi's `web_fetch` tool.
+ * Lightweight HTML readability extraction for Pi's `web_fetch` tool.
  */
 
 const HTML_ENTITIES: Readonly<Record<string, string>> = {
@@ -37,73 +37,6 @@ const SKIP_CLOSE_PATTERNS: Readonly<Record<string, RegExp>> = {
 
 const TOP_LEVEL_SKIP_TAGS = new Set(["script", "style", "noscript", "iframe", "noembed", "noframes", "title", "xmp"]);
 const NESTABLE_SKIP_TAGS = new Set(["svg", "template"]);
-const FOREIGN_ROOT_TAGS = new Set(["svg", "math"]);
-const SVG_INTEGRATION_TAGS = new Set(["foreignobject", "desc", "title"]);
-const MATH_TEXT_INTEGRATION_TAGS = new Set(["mi", "mo", "mn", "ms", "mtext"]);
-const MATH_TEXT_FOREIGN_CHILDREN = new Set(["mglyph", "malignmark"]);
-const HTML_VOID_TAGS = new Set([
-	"area",
-	"base",
-	"br",
-	"col",
-	"embed",
-	"hr",
-	"img",
-	"input",
-	"link",
-	"meta",
-	"param",
-	"source",
-	"track",
-	"wbr",
-]);
-// HTML5 §13.2.6.5 foreign-content start tags that break out to HTML mode.
-const FOREIGN_BREAKOUT_TAGS = new Set([
-	"b",
-	"big",
-	"blockquote",
-	"body",
-	"br",
-	"center",
-	"code",
-	"dd",
-	"div",
-	"dl",
-	"dt",
-	"em",
-	"embed",
-	"h1",
-	"h2",
-	"h3",
-	"h4",
-	"h5",
-	"h6",
-	"head",
-	"hr",
-	"i",
-	"img",
-	"li",
-	"listing",
-	"menu",
-	"meta",
-	"nobr",
-	"ol",
-	"p",
-	"pre",
-	"ruby",
-	"s",
-	"small",
-	"span",
-	"strong",
-	"strike",
-	"sub",
-	"sup",
-	"table",
-	"tt",
-	"u",
-	"ul",
-	"var",
-]);
 
 const BLOCK_HTML_TAGS = new Set([
 	"p",
@@ -126,19 +59,12 @@ interface TagInfo {
 	tagName: string;
 	isClose: boolean;
 	selfClosing: boolean;
-	rawTag: string;
 }
 
 type HtmlToken =
 	| { kind: "eof" }
 	| { kind: "comment" | "bogus" | "literal"; next: number }
 	| { kind: "tag"; next: number; info: TagInfo | null };
-
-interface SkipFrame {
-	tag: string;
-	mode: "html" | "integration" | "foreign";
-	ns?: "svg" | "math";
-}
 
 function isHtmlWhitespace(ch: string): boolean {
 	return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
@@ -248,58 +174,6 @@ function scanTagEnd(html: string, start: number): { closeGt: number; selfClosing
 	return null;
 }
 
-function extractTagAttrs(rawTag: string): Map<string, string> {
-	const attrs = new Map<string, string>();
-	const nameEnd = rawTag.search(HTML_WS_OR_SLASH_RE);
-	if (nameEnd === -1) return attrs;
-	let i = nameEnd;
-	const commit = (name: string, value: string) => {
-		const key = asciiLower(name);
-		if (key && !attrs.has(key)) attrs.set(key, value);
-	};
-	while (i < rawTag.length) {
-		while (i < rawTag.length && (isHtmlWhitespace(rawTag[i]!) || rawTag[i] === "/")) i++;
-		if (i >= rawTag.length) break;
-		const attrStart = i;
-		while (i < rawTag.length && !isHtmlWhitespace(rawTag[i]!) && rawTag[i] !== "/" && rawTag[i] !== "=") i++;
-		if (i === attrStart && rawTag[i] === "=") {
-			while (i < rawTag.length && !isHtmlWhitespace(rawTag[i]!) && rawTag[i] !== "/") i++;
-			commit(rawTag.slice(attrStart, i), "");
-			continue;
-		}
-		const name = rawTag.slice(attrStart, i);
-		while (i < rawTag.length && isHtmlWhitespace(rawTag[i]!)) i++;
-		if (rawTag[i] !== "=") {
-			commit(name, "");
-			continue;
-		}
-		i++;
-		while (i < rawTag.length && isHtmlWhitespace(rawTag[i]!)) i++;
-		const q = rawTag[i];
-		if (q === '"' || q === "'") {
-			const valStart = ++i;
-			while (i < rawTag.length && rawTag[i] !== q) i++;
-			commit(name, rawTag.slice(valStart, i));
-			if (i < rawTag.length) i++;
-		} else {
-			const valStart = i;
-			while (i < rawTag.length && !isHtmlWhitespace(rawTag[i]!)) i++;
-			commit(name, rawTag.slice(valStart, i));
-		}
-	}
-	return attrs;
-}
-
-function isFontBreakout(rawTag: string): boolean {
-	const attrs = extractTagAttrs(rawTag);
-	return attrs.has("color") || attrs.has("face") || attrs.has("size");
-}
-
-function isMathHtmlAnnotation(rawTag: string): boolean {
-	const enc = asciiLower(extractTagAttrs(rawTag).get("encoding") ?? "");
-	return enc === "text/html" || enc === "application/xhtml+xml";
-}
-
 function parseTagInfo(rawTag: string, selfClosing: boolean): TagInfo | null {
 	if (rawTag.startsWith("/")) {
 		if (rawTag.length < 2 || !ASCII_ALPHA_RE.test(rawTag[1]!)) return null;
@@ -309,7 +183,6 @@ function parseTagInfo(rawTag: string, selfClosing: boolean): TagInfo | null {
 			tagName: asciiLower(nameEnd === -1 ? rest : rest.slice(0, nameEnd)),
 			isClose: true,
 			selfClosing: false,
-			rawTag,
 		};
 	}
 	if (rawTag.length === 0 || !ASCII_ALPHA_RE.test(rawTag[0]!)) return null;
@@ -318,7 +191,6 @@ function parseTagInfo(rawTag: string, selfClosing: boolean): TagInfo | null {
 		tagName: asciiLower(nameEnd === -1 ? rawTag : rawTag.slice(0, nameEnd)),
 		isClose: false,
 		selfClosing,
-		rawTag,
 	};
 }
 
@@ -428,144 +300,43 @@ function scanHtmlToken(html: string, pos: number, allowCdata: boolean): HtmlToke
 	return { kind: "tag", next: end.closeGt + 1, info: parseTagInfo(html.slice(pos + 1, end.closeGt), end.selfClosing) };
 }
 
-function isBarrierFrame(frame: SkipFrame): boolean {
-	return frame.tag === "template" || frame.mode === "integration";
-}
-
 export function htmlToReadableText(html: string): string {
 	const out: string[] = [];
 	let i = 0;
 	let skipTag: string | null = null;
-	const skipStack: SkipFrame[] = [];
-	const scopeCounts: Array<Map<string, number>> = [new Map()];
-	let templateCount = 0;
-
-	const pushFrame = (frame: SkipFrame) => {
-		const cur = scopeCounts[scopeCounts.length - 1]!;
-		cur.set(frame.tag, (cur.get(frame.tag) ?? 0) + 1);
-		skipStack.push(frame);
-		if (frame.tag === "template") templateCount++;
-		if (isBarrierFrame(frame)) scopeCounts.push(new Map());
-	};
-
-	const popFrame = (): SkipFrame | undefined => {
-		const frame = skipStack.pop();
-		if (!frame) return undefined;
-		if (isBarrierFrame(frame)) scopeCounts.pop();
-		if (frame.tag === "template") templateCount--;
-		const cur = scopeCounts[scopeCounts.length - 1]!;
-		const next = (cur.get(frame.tag) ?? 0) - 1;
-		if (next > 0) cur.set(frame.tag, next);
-		else cur.delete(frame.tag);
-		return frame;
-	};
-
-	const resetSkipStack = (root: SkipFrame) => {
-		skipStack.length = 0;
-		scopeCounts.length = 0;
-		scopeCounts.push(new Map());
-		templateCount = 0;
-		pushFrame(root);
-	};
-
-	// Amortized O(1) lookup via per-barrier tag counts prevents O(N^2) scans on unmatched close tags.
-	const popMatching = (tagName: string) => {
-		if (skipStack.length === 0) return;
-		if (tagName === "template") {
-			if (templateCount === 0) return;
-			while (skipStack.length > 0) {
-				if (popFrame()?.tag === "template") return;
-			}
-			return;
-		}
-		const top = skipStack[skipStack.length - 1]!;
-		if (top.tag === "template") return;
-		const lookupScope =
-			top.mode === "integration" ? scopeCounts[scopeCounts.length - 2]! : scopeCounts[scopeCounts.length - 1]!;
-		if (!lookupScope.has(tagName)) return;
-		while (skipStack.length > 0) {
-			if (popFrame()?.tag === tagName) return;
-		}
-	};
+	const skipStack: Array<"svg" | "template"> = [];
 
 	while (i < html.length) {
 		if (skipTag) {
 			if (NESTABLE_SKIP_TAGS.has(skipTag)) {
 				const nextLt = html.indexOf("<", i);
 				if (nextLt === -1) break;
-				const top = skipStack[skipStack.length - 1];
-				const topMode = top?.mode ?? "html";
-				const token = scanHtmlToken(html, nextLt, topMode !== "html");
+				const topTag = skipStack[skipStack.length - 1];
+				const token = scanHtmlToken(html, nextLt, topTag === "svg");
 				if (token.kind === "eof") break;
 				if (token.kind === "tag" && token.info) {
-					const { tagName, isClose, selfClosing, rawTag } = token.info;
-					if (isClose && topMode !== "html" && (tagName === "p" || tagName === "br")) {
-						popFrame();
-						while (skipStack.length > 0 && skipStack[skipStack.length - 1]!.mode === "foreign") {
-							popFrame();
-						}
-						if (skipStack.length === 0) {
-							skipTag = null;
-							out.push(" ");
-							i = nextLt;
-							continue;
-						}
-						i = token.next;
-						continue;
-					}
-					if (
-						!isClose &&
-						topMode === "foreign" &&
-						(FOREIGN_BREAKOUT_TAGS.has(tagName) || (tagName === "font" && isFontBreakout(rawTag)))
-					) {
-						while (skipStack.length > 0 && skipStack[skipStack.length - 1]!.mode === "foreign") {
-							popFrame();
-						}
-						if (skipStack.length === 0) {
-							skipTag = null;
-							out.push(" ");
-							i = nextLt;
-							continue;
-						}
-					}
-					const active = skipStack[skipStack.length - 1];
-					const activeMode = active?.mode ?? "html";
+					const { tagName, isClose, selfClosing } = token.info;
 					if (!isClose) {
-						if (activeMode !== "foreign") {
-							if (
-								activeMode === "integration" &&
-								active?.ns === "math" &&
-								MATH_TEXT_INTEGRATION_TAGS.has(active.tag) &&
-								MATH_TEXT_FOREIGN_CHILDREN.has(tagName)
-							) {
-								if (!selfClosing) pushFrame({ tag: tagName, mode: "foreign", ns: "math" });
-							} else if (Object.hasOwn(SKIP_CLOSE_PATTERNS, tagName)) {
-								const afterRaw = skipRawText(html, token.next, tagName);
-								if (afterRaw === -1) break;
-								i = afterRaw;
-								continue;
-							} else if (FOREIGN_ROOT_TAGS.has(tagName)) {
-								if (!selfClosing) pushFrame({ tag: tagName, mode: "foreign", ns: tagName as "svg" | "math" });
-							} else if (tagName === "template") {
-								pushFrame({ tag: "template", mode: "html" });
-							} else if (!HTML_VOID_TAGS.has(tagName)) {
-								pushFrame({ tag: tagName, mode: "html" });
-							}
-						} else if (!selfClosing) {
-							if (FOREIGN_ROOT_TAGS.has(tagName)) {
-								pushFrame({ tag: tagName, mode: "foreign", ns: tagName as "svg" | "math" });
-							} else if (active?.ns === "svg" && SVG_INTEGRATION_TAGS.has(tagName)) {
-								pushFrame({ tag: tagName, mode: "integration", ns: "svg" });
-							} else if (
-								active?.ns === "math" &&
-								(MATH_TEXT_INTEGRATION_TAGS.has(tagName) ||
-									(tagName === "annotation-xml" && isMathHtmlAnnotation(rawTag)))
-							) {
-								pushFrame({ tag: tagName, mode: "integration", ns: "math" });
-							}
+						if (Object.hasOwn(SKIP_CLOSE_PATTERNS, tagName)) {
+							const afterRaw = skipRawText(html, token.next, tagName);
+							if (afterRaw === -1) break;
+							i = afterRaw;
+							continue;
 						}
-					} else {
-						popMatching(tagName);
+						if (tagName === "svg" && !selfClosing) {
+							skipStack.push("svg");
+						} else if (tagName === "template") {
+							skipStack.push("template");
+						}
+					} else if (tagName === "template") {
+						const idx = skipStack.lastIndexOf("template");
+						if (idx !== -1) skipStack.length = idx;
+						if (skipStack.length === 0) {
+							skipTag = null;
+							out.push(" ");
+						}
+					} else if (tagName === "svg" && topTag === "svg") {
+						skipStack.pop();
 						if (skipStack.length === 0) {
 							skipTag = null;
 							out.push(" ");
@@ -616,11 +387,8 @@ export function htmlToReadableText(html: string): string {
 				continue;
 			} else if (!isClose && NESTABLE_SKIP_TAGS.has(tagName) && !(tagName === "svg" && selfClosing)) {
 				skipTag = tagName;
-				resetSkipStack({
-					tag: tagName,
-					mode: tagName === "svg" ? "foreign" : "html",
-					...(tagName === "svg" ? { ns: "svg" } : {}),
-				});
+				skipStack.length = 0;
+				skipStack.push(tagName as "svg" | "template");
 			} else if (tagName === "br" || (isClose && BLOCK_HTML_TAGS.has(tagName))) {
 				out.push("\n");
 			} else {

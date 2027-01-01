@@ -190,26 +190,17 @@ describe("web-fetch SSRF, HTML, encoding, and pinning", () => {
 			'<div ="><style>">leading-eq hidden</style></div>',
 			'<style></style a=x="><style>">close-unquoted-eq hidden</style>',
 			"<template><svg><![CDATA[></template>]]>tmpl-svg-cdata hidden</svg></template>",
-			"<template><math><mi><![CDATA[></template>]]>tmpl-math-cdata hidden</mi></math></template>",
-			"<svg><p><style></svg>svg-breakout hidden</style>",
-			"<svg><desc><style></svg>svg-desc-style hidden</style></desc></svg>",
-			"<svg><foreignObject><div><![CDATA[></div></foreignObject></svg><style>]]></svg>svg-fo-html-cdata hidden</style>",
-			"<svg><desc><div></svg>desc-div-svg hidden</div></desc></svg>",
-			"<svg></p><style></svg>svg-end-p hidden</style>",
-			"<svg></br><style></svg>svg-end-br hidden</style>",
-			"<svg><desc></p><![CDATA[><style>]]></svg>desc-end-p hidden</style>",
-			"<svg><font color=x><style></svg>svg-font-color hidden</style>",
-			"<svg><mi><style></svg><script></style></svg>svg-mi hidden</script>",
-			"<svg><desc><math><annotation-xml><style></svg><script></style></svg>math-annot-plain hidden</script>",
-			'<template><math><annotation-xml encoding="text/html"><style></template>math-annot-html hidden</style></annotation-xml></math></template>',
-			"<template><math><mi><mglyph/><![CDATA[></template>]]>math-mglyph hidden</mi></math></template>",
-			"<svg><bloc\u212aquote>kelvin-breakout hidden</svg>",
 			"<title><!--</title><style>-->title-comment hidden</style>",
 			'<title><a b="</title><style>">title-attr hidden</style>',
 			"<xmp><!--</xmp><style>-->xmp-comment hidden</style>",
 		]) {
 			assert.equal(htmlToReadableText(cloaked), "", `expected empty readable text for: ${cloaked}`);
 		}
+		assert.equal(
+			htmlToReadableText("<svg><foreignObject><p>inside svg</p></foreignObject></svg><p>AfterSvgForeignObject</p>"),
+			"AfterSvgForeignObject",
+		);
+		assert.equal(htmlToReadableText("<svg><desc>hi</p></desc></svg><p>AfterStrayClose</p>"), "AfterStrayClose");
 		assert.equal(
 			htmlToReadableText("<textarea>a &lt; b <!--</textarea><style>-->textarea-comment hidden</style>"),
 			"a < b <!--",
