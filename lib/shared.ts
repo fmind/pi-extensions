@@ -3,7 +3,14 @@
  */
 
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import type { Theme, ToolAnnotations, ToolRenderContext } from "@earendil-works/pi-coding-agent";
+import {
+	DEFAULT_MAX_BYTES,
+	DEFAULT_MAX_LINES,
+	type Theme,
+	type ToolAnnotations,
+	type ToolRenderContext,
+	truncateHead,
+} from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 
 export const READ_ONLY_OPEN_WORLD: ToolAnnotations = {
@@ -57,6 +64,33 @@ export function truncateUtf8Bytes(output: string, maxBytes: number): { text: str
 	}
 	const text = output.slice(0, lo);
 	return { text, omitted: byteLength - Buffer.byteLength(text, "utf8") };
+}
+
+export function truncateBoundedHead(
+	text: string,
+	options: {
+		maxBytes?: number;
+		maxLines?: number;
+		formatNotice?: (omittedBytes: number) => string;
+	} = {},
+): { text: string; truncated: boolean } {
+	const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+	const maxLines = options.maxLines ?? DEFAULT_MAX_LINES;
+	const head = truncateHead(text, { maxBytes, maxLines });
+	if (!head.truncated) {
+		return { text, truncated: false };
+	}
+	const formatNotice = options.formatNotice ?? ((omitted: number) => `[Output truncated: ${omitted} bytes omitted.]`);
+	if (head.content) {
+		const omitted = Math.max(0, head.totalBytes - head.outputBytes);
+		return { text: `${head.content}\n\n${formatNotice(omitted)}`, truncated: true };
+	}
+	const clipped = truncateUtf8Bytes(text, maxBytes);
+	if (clipped.omitted === 0) {
+		return { text: clipped.text, truncated: false };
+	}
+	const notice = formatNotice(clipped.omitted);
+	return { text: clipped.text ? `${clipped.text}\n\n${notice}` : notice, truncated: true };
 }
 
 export function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {

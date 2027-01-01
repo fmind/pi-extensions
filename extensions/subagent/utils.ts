@@ -4,7 +4,7 @@
 
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-works/pi-coding-agent";
-import { sliceSafe, truncateUtf8Bytes } from "../../lib/shared.ts";
+import { sliceSafe, truncateBoundedHead, truncateUtf8Bytes } from "../../lib/shared.ts";
 
 export const MAX_PARALLEL_TASKS = 8;
 export const MAX_STDERR_BYTES = 16 * 1024;
@@ -83,7 +83,7 @@ function clipPreview(value: unknown, maxChars: number): string | undefined {
 	return typeof value === "string" ? sliceSafe(value, maxChars) : undefined;
 }
 
-function compactToolCallArgs(toolName: string, args: unknown): Record<string, unknown> {
+export function compactToolCallArgs(toolName: string, args: unknown): Record<string, unknown> {
 	const safeArgs = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
 	switch (toolName) {
 		case "bash": {
@@ -299,20 +299,13 @@ export function truncateParallelOutput(output: string, maxBytes = PER_TASK_OUTPU
 }
 
 export function truncateModelOutput(output: string): string {
-	const initial = truncateHead(output);
-	if (!initial.truncated) return output;
-	const maxBodyBytes = DEFAULT_MAX_BYTES - TRUNCATION_NOTICE_RESERVE;
-	const body = truncateHead(output, {
+	if (!truncateHead(output).truncated) return output;
+	return truncateBoundedHead(output, {
+		maxBytes: DEFAULT_MAX_BYTES - TRUNCATION_NOTICE_RESERVE,
 		maxLines: DEFAULT_MAX_LINES - 2,
-		maxBytes: maxBodyBytes,
-	});
-	if (body.content) {
-		const notice = `[Output truncated: ${initial.totalBytes - body.outputBytes} bytes omitted. Stored details retain up to 64 KiB per text block.]`;
-		return `${body.content}\n\n${notice}`;
-	}
-	const { text, omitted } = truncateUtf8Bytes(output, maxBodyBytes);
-	const notice = `[Output truncated: ${omitted} bytes omitted. Stored details retain up to 64 KiB per text block.]`;
-	return text ? `${text}\n\n${notice}` : notice;
+		formatNotice: (omitted) =>
+			`[Output truncated: ${omitted} bytes omitted. Stored details retain up to 64 KiB per text block.]`,
+	}).text;
 }
 
 export async function mapWithConcurrencyLimit<TIn, TOut>(

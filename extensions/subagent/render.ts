@@ -16,6 +16,7 @@ import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { formatErrorPreview, formatExpandHint, renderText, sanitizeTerminalText, sliceSafe } from "../../lib/shared.ts";
 import type { AgentScope } from "./agents.ts";
 import {
+	compactToolCallArgs,
 	formatFailureStatus,
 	getFailureSummary,
 	getFinalOutput,
@@ -94,7 +95,7 @@ export function formatToolCall(
 	args: Record<string, unknown> | undefined,
 	themeFg: (color: any, text: string) => string,
 ): string {
-	const safeArgs = args && typeof args === "object" ? args : {};
+	const compact = compactToolCallArgs(toolName, args);
 	const shortenPath = (raw: unknown, fallback = "...") => {
 		const clean = safeLine(raw, fallback);
 		const home = os.homedir();
@@ -103,49 +104,47 @@ export function formatToolCall(
 
 	switch (toolName) {
 		case "bash": {
-			const command = safeLine(safeArgs.command, "...");
+			const command = safeLine(compact.command, "...");
 			const preview = command.length > 60 ? `${sliceSafe(command, 60)}...` : command;
 			return themeFg("muted", "$ ") + themeFg("toolOutput", preview);
 		}
 		case "read": {
-			const target = shortenPath(safeArgs.file_path ?? safeArgs.path);
-			const lineRange = formatReadLineRange(safeArgs.offset, safeArgs.limit);
+			const target = shortenPath(compact.path);
+			const lineRange = formatReadLineRange(compact.offset, compact.limit);
 			let text = themeFg("accent", target);
 			if (lineRange) text += themeFg("warning", lineRange);
 			return themeFg("muted", "read ") + text;
 		}
 		case "write": {
-			const target = shortenPath(safeArgs.file_path ?? safeArgs.path);
-			const content = asString(safeArgs.content);
-			const lines =
-				typeof safeArgs.lineCount === "number" ? safeArgs.lineCount : content ? content.split("\n").length : 0;
+			const target = shortenPath(compact.path);
+			const lines = typeof compact.lineCount === "number" ? compact.lineCount : 0;
 			let text = themeFg("muted", "write ") + themeFg("accent", target);
 			if (lines > 1) text += themeFg("dim", ` (${lines} lines)`);
 			return text;
 		}
 		case "edit":
-			return themeFg("muted", "edit ") + themeFg("accent", shortenPath(safeArgs.file_path ?? safeArgs.path));
+			return themeFg("muted", "edit ") + themeFg("accent", shortenPath(compact.path));
 		case "ls":
-			return themeFg("muted", "ls ") + themeFg("accent", shortenPath(safeArgs.path, "."));
+			return themeFg("muted", "ls ") + themeFg("accent", shortenPath(compact.path, "."));
 		case "find":
 			return (
 				themeFg("muted", "find ") +
-				themeFg("accent", safeLine(safeArgs.pattern, "*")) +
-				themeFg("dim", ` in ${shortenPath(safeArgs.path, ".")}`)
+				themeFg("accent", safeLine(compact.pattern, "*")) +
+				themeFg("dim", ` in ${shortenPath(compact.path, ".")}`)
 			);
 		case "grep":
 			return (
 				themeFg("muted", "grep ") +
-				themeFg("accent", `/${safeLine(safeArgs.pattern)}/`) +
-				themeFg("dim", ` in ${shortenPath(safeArgs.path, ".")}`)
+				themeFg("accent", `/${safeLine(compact.pattern)}/`) +
+				themeFg("dim", ` in ${shortenPath(compact.path, ".")}`)
 			);
 		default: {
 			let argsStr = "";
-			if (typeof safeArgs._truncated === "string") {
-				argsStr = sanitizeTerminalText(safeArgs._truncated, true);
+			if (typeof compact._truncated === "string") {
+				argsStr = sanitizeTerminalText(compact._truncated, true);
 			} else {
 				try {
-					argsStr = sanitizeTerminalText(JSON.stringify(safeArgs) ?? "", true);
+					argsStr = sanitizeTerminalText(JSON.stringify(compact) ?? "", true);
 				} catch {
 					argsStr = "{...}";
 				}

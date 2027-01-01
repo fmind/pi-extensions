@@ -13,7 +13,7 @@ import {
 	type ExtensionContext,
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
-import { raceWithAbort, sanitizeTerminalText, sliceSafe, toolError, truncateUtf8Bytes } from "../../lib/shared.ts";
+import { raceWithAbort, sanitizeTerminalText, sliceSafe, toolError, truncateBoundedHead } from "../../lib/shared.ts";
 
 const DEFAULT_MODEL = "gemini-3.8-flash";
 const DEFAULT_SEARCH_TIMEOUT_MS = 30_000;
@@ -312,6 +312,7 @@ export function createWebSearchRunner(pi: ExtensionAPI, options: WebSearchClient
 			let usingVertex = false;
 			let tokenFromCache = false;
 			let tokenUsed: string | undefined;
+			let authError: unknown;
 			const headers: Record<string, string> = { "Content-Type": "application/json" };
 
 			if (project) {
@@ -335,19 +336,7 @@ export function createWebSearchRunner(pi: ExtensionAPI, options: WebSearchClient
 					if (signal?.aborted) {
 						return toolError<WebSearchDetails>("web_search aborted", { error: "aborted" });
 					}
-					try {
-						await resolveFallbackApiKey();
-					} catch {
-						if (signal?.aborted) {
-							return toolError<WebSearchDetails>("web_search aborted", { error: "aborted" });
-						}
-					}
-					if (!apiKey) {
-						const msg = error instanceof Error ? error.message : String(error);
-						return toolError<WebSearchDetails>(`web_search authentication failed: ${sanitizeTerminalText(msg, true)}`, {
-							error: "auth_failed",
-						});
-					}
+					authError = error;
 				}
 			}
 
@@ -367,6 +356,12 @@ export function createWebSearchRunner(pi: ExtensionAPI, options: WebSearchClient
 			}
 
 			if (!url) {
+				if (authError !== undefined) {
+					const msg = authError instanceof Error ? authError.message : String(authError);
+					return toolError<WebSearchDetails>(`web_search authentication failed: ${sanitizeTerminalText(msg, true)}`, {
+						error: "auth_failed",
+					});
+				}
 				return toolError<WebSearchDetails>(
 					"web_search requires Google ADC with a configured GCP project (`gcloud auth application-default login` + `gcloud config set project` or `GOOGLE_CLOUD_PROJECT`) or `GEMINI_API_KEY`.",
 					{ error: "missing_credentials" },
@@ -474,20 +469,12 @@ export function createWebSearchRunner(pi: ExtensionAPI, options: WebSearchClient
 			if (truncateHead(fullText).truncated) {
 				const sourcesLines = sourcesBlock ? sourcesBlock.split("\n").length - 1 : 0;
 				const actualSourcesBytes = Buffer.byteLength(sourcesBlock, "utf8");
-				const maxAnswerBytes = Math.max(256, DEFAULT_MAX_BYTES - actualSourcesBytes - 160);
-				const maxAnswerLines = Math.max(10, DEFAULT_MAX_LINES - sourcesLines - 3);
-				const head = truncateHead(answer, { maxBytes: maxAnswerBytes, maxLines: maxAnswerLines });
-				if (head.truncated) {
-					if (head.content) {
-						const omitted = Math.max(0, Buffer.byteLength(answer, "utf8") - head.outputBytes);
-						boundedAnswer = `${head.content}\n\n[Output truncated: ${omitted} bytes omitted.]`;
-					} else {
-						const clipped = truncateUtf8Bytes(answer, maxAnswerBytes);
-						boundedAnswer =
-							clipped.omitted > 0
-								? `${clipped.text}\n\n[Output truncated: ${clipped.omitted} bytes omitted.]`
-								: clipped.text;
-					}
+				const bounded = truncateBoundedHead(answer, {
+					maxBytes: Math.max(256, DEFAULT_MAX_BYTES - actualSourcesBytes - 160),
+					maxLines: Math.max(10, DEFAULT_MAX_LINES - sourcesLines - 3),
+				});
+				if (bounded.truncated) {
+					boundedAnswer = bounded.text;
 					finalText = `${boundedAnswer}${sourcesBlock}`;
 				}
 			}

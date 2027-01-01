@@ -25,15 +25,14 @@ function formatNotifyTitle(pi: ExtensionAPI, cwd: string): string {
 
 function sendNotification(title: string, body: string): void {
 	if (!process.stdout.isTTY || process.env.ZELLIJ) return;
-	const safeTitle = sanitizeNotifyText(title) || "Pi";
 	const safeBody = sanitizeNotifyText(body);
 	if (!safeBody) return;
 	if (process.env.KITTY_WINDOW_ID) {
-		process.stdout.write(`\x1b]99;i=1:d=0;${safeTitle}\x1b\\`);
+		process.stdout.write(`\x1b]99;i=1:d=0;${title}\x1b\\`);
 		process.stdout.write(`\x1b]99;i=1:p=body;${safeBody}\x1b\\`);
 		return;
 	}
-	process.stdout.write(`\x1b]777;notify;${safeTitle};${safeBody}\x07`);
+	process.stdout.write(`\x1b]777;notify;${title};${safeBody}\x07`);
 }
 
 export default function (pi: ExtensionAPI) {
