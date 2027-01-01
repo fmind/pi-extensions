@@ -307,7 +307,7 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 			return `- ${name}: ${desc} (tools: ${tools}${model}${thinking})`;
 		});
 		if (customAgents.length > MAX_PROMPT_USER_AGENTS) {
-			lines.push(`- (+${customAgents.length - MAX_PROMPT_USER_AGENTS} more user agents in ${CONFIG_DIR_NAME}/agents)`);
+			lines.push(`- (+${customAgents.length - MAX_PROMPT_USER_AGENTS} more user agents in ~/.pi/agent/agents)`);
 		}
 		opts.sections.subagents = ["Available user subagents (invoke with the `subagent` tool):", ...lines].join("\n");
 	});
@@ -365,7 +365,7 @@ export default function (pi: ExtensionAPI, defaultRunOptions: SubagentExtensionO
 		label: "Subagent",
 		description: [
 			"Delegate tasks to specialized subagents with isolated context.",
-			`Built-in agents: research (read-only codebase) and worker (scoped edits/tests), plus any user agents in ${CONFIG_DIR_NAME}/agents.`,
+			`Built-in agents: research (read-only codebase) and worker (scoped edits/tests), plus any user agents in ~/.pi/agent/agents.`,
 			"Modes: single (agent + task) or parallel (tasks array).",
 			`Default agent scope is "user". To include project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
 		].join(" "),

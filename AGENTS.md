@@ -1,15 +1,15 @@
 # AGENTS.md
 
-`fmind/pi-extensions` ships personal TypeScript extensions (`notify`, `subagent`, `web-fetch`, `web-search`) for the Pi coding agent.
+`fmind/pi-extensions` ships personal TypeScript extensions for the Pi coding agent.
 
 It stays zero-dependency, fail-closed, and commit-pinned in `~/.pi/agent/settings.json`, leaving host settings and external packages outside this repo.
 
 ## Principles
 
 - **Zero npm dependencies**: Keep runtime imports to Node built-ins and Pi peer packages declared in [package.json](package.json), maintaining ambient types in [tests/pi-env.d.ts](tests/pi-env.d.ts) and mocks in [tests/pi-mocks.ts](tests/pi-mocks.ts) instead of `node_modules`.
-- **Isolate subagents fail-closed**: Confine child `cwd` to the workspace, run child `pi` with `--no-approve` and `--exclude-tools subagent`, reject project symlinks, default omitted project tools to read-only, and require interactive approval for project-local agents.
+- **Isolate subagents fail-closed**: Confine child `cwd` to the workspace, spawn child `pi` with `--no-approve` and `--exclude-tools subagent`, reject project symlinks, default omitted project tools to read-only, and require interactive approval for project agents.
 - **Guard network and terminal IO**: Pin `web-fetch/` HTTPS fetches to validated public IPs across every redirect hop with bounded decompression, keep `web-search/` on official Google endpoints without redirects, and sanitize untrusted text via [lib/shared.ts](lib/shared.ts).
-- **Use native Pi APIs**: Return `isError: true` directly from tool `execute()` results, check `ctx.mode === "tui"` before writing terminal escapes, expose `outputSchema` and `structuredContent` on web tools, and format expand hints via `context.keyHint`.
+- **Use native Pi APIs**: Return `isError: true` from `execute()`, check `ctx.mode === "tui"` before writing terminal escapes, expose `outputSchema` and `structuredContent` on web tools, and format expand hints via `context.keyHint`.
 - **Keep helpers outside `extensions/`**: Place shared utilities in `lib/` so Pi directory discovery never loads helper modules, and declare every extension entry point in [package.json](package.json).
 - **Regenerate locks only**: Never hand-edit `mise.lock`. Run `mise lock` after updating tool pins.
 
@@ -17,7 +17,7 @@ It stays zero-dependency, fail-closed, and commit-pinned in `~/.pi/agent/setting
 
 - **Full CI gate**: `mise run all` (runs `check` and `test`). List tasks via `mise tasks`.
 - **Format sources**: `mise run format` (runs `dprint` and `biome`).
-- **Focused checks & tests**: `mise run check:<area>` (`ts`, `pi`, `links`, `format`, `leaks`, `tasks`, `actions`), `mise run test`, or `node --test --import ./tests/pi-mocks.ts tests/<name>.test.ts`.
+- **Focused checks & tests**: `mise run check:<area>` (see `mise tasks`), `mise run test`, or `node --test --import ./tests/pi-mocks.ts tests/<name>.test.ts`.
 - **Online security audit**: `mise run secure` (audits tools, workflows, and documentation links online).
 
 ## Layout

@@ -6,20 +6,22 @@
 
 [![CI](https://github.com/fmind/pi-extensions/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fmind/pi-extensions/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-174EA6)](LICENSE)
 
-Personal, **zero-dependency** TypeScript extensions for the [Pi coding agent](https://github.com/earendil-works/pi).
+Personal TypeScript extensions for the [Pi coding agent](https://github.com/earendil-works/pi) with **zero third-party runtime dependencies**.
+
+They add desktop alerts, isolated subagent workers, safe web fetching, and Google-grounded web search.
 
 ```mermaid
 mindmap
   root((pi-extensions))
     notify
-      OSC 777/99 alerts
+      Terminal alerts
       Zellij aware
     subagent
       Isolated workers
       Workspace confined
     web-fetch
-      SSRF-pinned HTTPS
-      HTML readability
+      SSRF-safe HTTPS
+      Readable text
     web-search
       Vertex AI ADC
       Gemini API
@@ -27,10 +29,18 @@ mindmap
 
 ## Features
 
-- **`extensions/notify.ts`**: Emits sanitized, session-labeled OSC 777/99 terminal alerts in TUI mode outside Zellij.
-- **`extensions/subagent/`**: Spawns isolated `pi --mode json -p --no-session --no-approve --exclude-tools subagent` workers in single or parallel mode confined to the current workspace, injects user agents lazily via `before_agent_start`, and exposes `/agents` to inspect resolved agents.
-- **`extensions/web-fetch/`**: SSRF-pinned HTTPS `web_fetch` with bounded `gzip`/`deflate`/`br` decompression, HTML5 readability extraction, and Pi `outputSchema`/`structuredContent` for `codemode`.
-- **`extensions/web-search/`**: Vertex AI ADC (or Gemini API / Pi `modelRegistry`) `web_search` with catalog cost tracking and Pi `outputSchema`/`structuredContent` for `codemode`.
+- **Safe web fetching**: Read public pages and endpoints with private-network blocking and readable text extraction.
+- **Isolated subagents**: Delegate tasks to isolated workers, with `/agents` to inspect built-in, user, and project roles.
+- **Desktop notifications**: Send sanitized alerts when Pi finishes a turn or waits for input.
+- **Grounded web search**: Search the live web through Google Search grounding.
+
+## Prerequisites
+
+| Requirement                        | Used for       | Notes                                      |
+| :--------------------------------- | :------------- | :----------------------------------------- |
+| Pi coding agent                    | All extensions | Loads extensions from your Pi settings     |
+| Google Cloud ADC or Gemini API key | Web search     | Optional if you only use other tools       |
+| Terminal with notification support | Desktop alerts | Ghostty, Kitty, iTerm2, WezTerm, or Zellij |
 
 ## Install
 
@@ -44,29 +54,31 @@ Pin a full commit SHA in `~/.pi/agent/settings.json`:
 }
 ```
 
+Restart `pi`, then run `/agents` to confirm the built-in research and worker agents are available.
+
 ## Usage
 
-After adding the pinned entry to `~/.pi/agent/settings.json`, restart `pi` to load the four extensions automatically.
+All four extensions load automatically once pinned in settings, with optional environment variables for search and subagent limits.
 
-| Environment variable         | Default            | Purpose                                                                                                   |
-| :--------------------------- | :----------------- | :-------------------------------------------------------------------------------------------------------- |
-| `PI_WEB_SEARCH_MODEL`        | `gemini-3.8-flash` | Override the Gemini model used by `web_search`                                                            |
-| `GOOGLE_CLOUD_PROJECT`       | ADC or `gcloud`    | GCP project for Vertex AI `web_search`                                                                    |
-| `GOOGLE_CLOUD_LOCATION`      | `global`           | Vertex AI location for `web_search`                                                                       |
-| `GOOGLE_CLOUD_QUOTA_PROJECT` | ADC quota project  | Optional `x-goog-user-project` billing header for Vertex AI                                               |
-| `GEMINI_API_KEY`             | unset              | Fallback Gemini Developer API key when Vertex AI ADC is unavailable                                       |
-| `PI_SUBAGENT_CONCURRENCY`    | `4` (`1` local)    | Cap parallel subagent workers from `1` to `8` (default `4`, or `1` for local providers and loopback URLs) |
-| `PI_SUBAGENT_TIMEOUT_MS`     | `600000`           | Per-subagent timeout in milliseconds (`1000` to `3600000`)                                                |
+| Variable                     | Default                | Purpose                                                    |
+| :--------------------------- | :--------------------- | :--------------------------------------------------------- |
+| `PI_WEB_SEARCH_MODEL`        | `gemini-3.8-flash`     | Override the Gemini model used for web search              |
+| `GOOGLE_CLOUD_PROJECT`       | ADC or gcloud config   | GCP project for Vertex AI search                           |
+| `GOOGLE_CLOUD_LOCATION`      | global                 | Vertex AI region for search requests                       |
+| `GOOGLE_CLOUD_QUOTA_PROJECT` | ADC quota project      | Optional billing header project for Vertex AI              |
+| `GEMINI_API_KEY`             | unset                  | Fallback Gemini API key when ADC is unavailable            |
+| `PI_SUBAGENT_CONCURRENCY`    | 4 (1 for local models) | Maximum parallel subagents, from 1 to 8                    |
+| `PI_SUBAGENT_TIMEOUT_MS`     | 600000                 | Per-subagent timeout in milliseconds, from 1000 to 3600000 |
 
 ## Development
 
-| Task                               | Purpose                                                                          |
-| :--------------------------------- | :------------------------------------------------------------------------------- |
-| `mise install && mise run install` | Install pinned tools and Git hooks                                               |
-| `mise run format`                  | Format all sources and configs                                                   |
-| `mise run test`                    | Run native Node tests with coverage floors                                       |
-| `mise run all`                     | Lint, type-check, format-check, link-check, audit workflows, leak scan, and test |
-| `mise run upgrade`                 | Upgrade GitHub Actions SHAs and dprint plugins                                   |
+| Task                               | Purpose                                                     |
+| :--------------------------------- | :---------------------------------------------------------- |
+| `mise install && mise run install` | Install pinned tools and Git hooks                          |
+| `mise run format`                  | Format all sources and config files                         |
+| `mise run test`                    | Run native Node tests with coverage floors                  |
+| `mise run all`                     | Run all offline checks and tests                            |
+| `mise run upgrade`                 | Upgrade mise tools, GitHub Actions SHAs, and dprint plugins |
 
 ## Security
 

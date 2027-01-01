@@ -108,7 +108,7 @@ describe("subagent extension integration", () => {
 				assert.equal(subagent.exposure, "model-only");
 				assert.ok((subagent.promptGuidelines?.length ?? 0) > 0);
 				assert.doesNotMatch(subagent.description, /fmind-review-\*/);
-				assert.match(subagent.description, /plus any user agents in \.pi\/agents\./);
+				assert.match(subagent.description, /plus any user agents in ~\/\.pi\/agent\/agents\./);
 
 				const customUserDir = path.join(tmp, "__empty_user_dir__", "agents");
 				fs.mkdirSync(customUserDir, { recursive: true });
