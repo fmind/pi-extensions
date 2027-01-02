@@ -8,6 +8,7 @@ locked_verify_provenance = true
 lockfile = true
 lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 minimum_release_age = "2d"
+minimum_release_age_excludes = ["github:fmind/theme"]
 task.quiet = true
 task.run_auto_install = false
 
@@ -22,6 +23,7 @@ arbitre = "latest"
 betterleaks = "latest"
 biome = "latest"
 dprint = "latest"
+"github:fmind/theme" = "latest"
 lefthook = "latest"
 # Held: 0.25.0 lacks macos-arm64 release assets.
 lychee = "0.24"
@@ -46,7 +48,7 @@ depends = ["check", "test"]
 
 [tasks.check]
 description = "Run all offline static checks in parallel"
-depends = ["check:actions", "check:format", "check:leaks", "check:links", "check:tasks", "check:ts"]
+depends = ["check:actions", "check:format", "check:leaks", "check:links", "check:tasks", "check:theme", "check:ts"]
 
 [tasks."check:actions"]
 hide = true
@@ -84,6 +86,12 @@ hide = true
 description = "Validate repository task, lockfile, and Git hook definitions"
 output = "summary"
 run = ["mise tasks validate", "mise lock --check", "lefthook validate"]
+
+[tasks."check:theme"]
+hide = true
+description = "Audit repository banner colors and SVG XML compliance"
+output = "summary"
+run = "theme audit docs/assets/banner.svg"
 
 [tasks."check:ts"]
 hide = true
