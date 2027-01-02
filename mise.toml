@@ -127,6 +127,7 @@ run = [
   { parallel = [
     "arbitre --online=strict --strict-exit",
     "lychee .",
+    "mise audit --no-global",
   ] },
 ]
 
